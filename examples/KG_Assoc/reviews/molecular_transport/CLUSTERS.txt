@@ -1,0 +1,115 @@
+"""Transform authenticated R3 cluster counts and remove one largest per frame."""
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+R3 = runpy.run_path(str(HERE.parent/'bond_network_rheology/ANALYZE.txt'))
+table, save, need = (R3[k] for k in ('table','save','need'))
+DATA = R3['DATA']
+SOURCE = R3['TOPOLOGY']
+OUT = DATA/'analysis/topology/cluster_distributions_v1'
+FRAMES = 10_000
+
+
+def histograms(counts, largest, stars, frames=FRAMES):
+    need(sum(largest.values())==frames and sum(s*c for s,c in counts.items())==stars*frames
+         and all(0<=c<=counts[s] for s,c in largest.items()), 'invalid component counts')
+    finite = counts-largest
+    sizes = range(1,stars+1)
+    n = sum(counts.values())
+    nf = sum(finite.values())
+    mass = sum(s*c for s,c in finite.items())
+    rows = [dict(size=s, number=counts[s]/n, star=s*counts[s]/(stars*frames),
+                 largest=largest[s]/frames, finite_number=finite[s]/nf if nf else 0.,
+                 finite_star=s*finite[s]/mass if mass else 0.)
+            for s in sizes]
+    summary = dict(isolated_fraction=counts[1]/(stars*frames), finite_fraction=mass/(stars*frames),
+                   finite_multistar_fraction=(mass-finite[1])/(stars*frames),
+                   largest_fraction=1-mass/(stars*frames),
+                   mean_finite_size=mass/nf if nf else 0.,
+                   star_weighted_finite_size=sum(s*s*c for s,c in finite.items())/mass if mass else 0.)
+    return rows, summary
+
+
+def main():
+    need(not OUT.exists() and not OUT.is_symlink() and OUT.parent.resolve()==OUT.parent,
+         'need a fresh canonical cluster directory')
+    source_paths = [SOURCE/file for file in ('components.csv','history.csv','systems.csv')]
+    before = {p:R3['digest'](p) for p in source_paths}
+    counts = defaultdict(Counter)
+    for row in table(source_paths[0]):
+        need(int(row['frame_count'])==FRAMES, 'R3 frame count differs')
+        counts[row['system_id'],row['replica']][int(row['size'])] = int(row['component_count'])
+    metadata = {(r['system_id'],r['replica']):r for r in table(source_paths[1])}
+    manifest = table(DATA/'manifests/trajectories.csv')
+    need(len(counts)==45 and len(manifest)==69 and set(metadata)==set(counts),'cluster scope differs')
+    distributions, summaries = {}, []
+    with TemporaryDirectory(prefix='kg-r4-topology-') as name:
+        binary = Path(name)/'read_max'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        '-I',str(HERE.parent/'bond_network_rheology'),
+                        str(HERE/'READ_MAX.txt'),'-o',str(binary)],check=True)
+        for row in manifest:
+            sid, replica = key = row['system_id'],row['replica']
+            path = DATA/row['canonical_directory']/'run.com_trajectory'
+            from com_transport import metadata_for
+            stars = len(metadata_for(path)['molecule_ids'])
+            if row['category']=='nonassociating':
+                count, largest, method = Counter({1:stars*FRAMES}),Counter({1:FRAMES}),'authenticated empty control'
+            else:
+                count = counts[key]
+                largest = Counter({s:c for s,c in count.items() if s>stars/2})
+                method = 'unique majority per frame'
+                if sum(largest.values())!=FRAMES:
+                    topology = path.with_name('run.topology')
+                    pin = {}
+                    R3['pin'](topology,json.loads(row['output_sha256'])[topology.name],pin)
+                    text = subprocess.check_output([str(binary),str(topology),str(stars)],text=True)
+                    largest = Counter(dict(tuple(map(int,line.split())) for line in text.splitlines()))
+                    need(R3['signature'](topology)==pin[topology], 'topology changed')
+                    method = 'read topology for largest order statistic'
+                compiled_largest = sum(s*c for s,c in largest.items())/(stars*FRAMES)
+                need(abs(compiled_largest-float(metadata[key]['largest_fraction']))<1e-12,
+                     'largest fraction differs from R3')
+            rows, summary = histograms(count,largest,stars)
+            distributions[key] = rows
+            summaries.append(dict(system_id=sid,replica=replica,**summary))
+            print(sid,replica,method,flush=True)
+    by_size = defaultdict(list)
+    for (sid,replica), rows in distributions.items():
+        for r in rows:
+            by_size[sid,r['size']].append({k:v for k,v in r.items() if k!='size'})
+    system_rows = []
+    for (sid,size), rows in sorted(by_size.items()):
+        group = [dict(system_id=sid,replica=i,**row) for i,row in enumerate(rows)]
+        fields = R3['summarize'](group)[0]
+        system_rows.append(dict(system_id=fields.pop('system_id'),size=size,**fields))
+    # Compare complete distributions against independent histories at Ea=4.
+    prefix='F04_N010_RP080_EE08_EA'
+    tv = []
+    for a,b in [('04','04'),('04','06'),('04','08'),('04','10')]:
+        for ra in ('r001','r002','r003'):
+            for rb in ('r001','r002','r003'):
+                if a==b and ra>=rb:
+                    continue
+                x,y = distributions[prefix+a,ra],distributions[prefix+b,rb]
+                tv.append(dict(Ea_first=a,Ea_second=b,replica_first=ra,replica_second=rb,**{
+                          key:.5*sum(abs(i[key]-j[key]) for i,j in zip(x,y))
+                          for key in ('number','star','largest','finite_number','finite_star')}))
+    need({p:R3['digest'](p) for p in source_paths}==before,'R3 topology outputs changed')
+    OUT.mkdir()
+    save(OUT/'history_metrics.csv',summaries)
+    save(OUT/'system_metrics.csv',R3['summarize'](summaries))
+    save(OUT/'distributions.csv',system_rows)
+    save(OUT/'history_distributions.csv',[dict(system_id=sid,replica=replica,**r)
+         for (sid,replica), rows in sorted(distributions.items()) for r in rows])
+    save(OUT/'Ea_distribution_distances.csv',tv)
+    print('PASS 69 complete and largest-excluded component distributions')
+
+
+if __name__=='__main__':
+    main()

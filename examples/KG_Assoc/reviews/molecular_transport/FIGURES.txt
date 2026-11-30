@@ -1,0 +1,74 @@
+"""Produce six standalone figure entry points from saved R4 tables."""
+from pathlib import Path
+from pprint import pformat
+import runpy
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+M=runpy.run_path(str(HERE/'MSD.txt'))
+C=runpy.run_path(str(HERE/'CLUSTERS.txt'))
+DYN,TOP=M['OUT'],C['OUT']
+CENTER='F04_N010_RP080'
+SCRIPT='''"""Regenerate this figure with python3 {file}.py.
+Reads relative CSVs from ../curves/ or the parent cluster data directory.
+PANELS identifies physical systems (three original histories per system).
+"""
+from pathlib import Path
+from plot_r4 import render
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+TITLE = {title!r}
+MODE = {mode!r}
+PANELS = {panels}
+LAYOUT = {shape!r}
+SIZE = {size!r}
+X_LIMITS = None
+Y_LIMITS = None
+COLORS = ('#2166ac', '#d0571b', '#008978', '#864e94', '#836400', '#222222')
+LINE_STYLE = '-'
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+LEGEND = 'best'
+LEGEND_SIZE = 8
+FORMATS = ('pdf', 'png')
+DPI = 170
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def build():
+    energy=[(f'{CENTER}_EE{e:02d}_EA04',f'Ee={e}') for e in (4,6,8,10,12)]
+    kinetic=[(f'{CENTER}_EE08_EA{a:02d}',f'Ea={a}') for a in (4,6,8,10)]
+    control=[(CENTER+'_NONASSOC','Control')]
+    comparisons=[(g,[(g+'_EE08_EA04','Ee=8, Ea=4'),(g+'_NONASSOC','Control')])
+                 for g in ('F04_N010_RP020',CENTER,'F04_N040_RP080','F06_N010_RP080')]
+    cluster=[r for r in C['table'](TOP/'distributions.csv') if r['system_id'] in {s for s,_ in energy}]
+    C['save'](TOP/'cluster_plot.csv',[{k:r[k] for k in ('system_id','size','number','star','finite_star')}
+                                    for r in cluster])
+    C['save'](TOP/'cluster_metrics.csv',C['table'](TOP/'system_metrics.csv'))
+    for output, specs in (
+        (DYN,[('msd_vs_Ee','Center-of-mass motion at fixed Ea=4','msd',[('F04/N10/ρp=0.80',energy+control)],(1,1),(7.7,4.7)),
+              ('msd_vs_Ea','Center-of-mass motion at fixed Ee=8','msd',[('F04/N10/ρp=0.80',kinetic+control)],(1,1),(7.7,4.7)),
+              ('msd_association_vs_control','Geometry-matched transport','msd',comparisons,(2,2),(10,7.3)),
+              ('effective_mobility','Effective center-of-mass mobility','effective',
+               [('Association energy',energy+control),('Activation barrier',kinetic+control)],(1,2),(10.5,4.7))]),
+        (TOP,[('cluster_sizes_vs_Ee','Cluster distributions at fixed Ea=4','clusters',[('',energy)],(1,3),(13,4.6)),
+              ('cluster_statistics_vs_Ea','Cluster statistics at fixed Ee=8','ea_clusters',[('',kinetic)],(1,3),(13,4.6))]),
+    ):
+        folder=output/'figures'
+        folder.mkdir()
+        (folder/'plot_r4.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+        for file,title,mode,panels,shape,size in specs:
+            script=folder/f'{file}.py'
+            script.write_text(SCRIPT.format(file=file,title=title,mode=mode,panels=pformat(panels,width=95),
+                                            shape=shape,size=size))
+            subprocess.run([sys.executable,str(script)],check=True)
+    print('PASS 6 editable figure sets')
+
+
+if __name__=='__main__':
+    build()

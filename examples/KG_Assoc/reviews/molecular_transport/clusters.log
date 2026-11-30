@@ -1,0 +1,70 @@
+F03_N010_RP080_EE08_EA04 r001 unique majority per frame
+F03_N010_RP080_EE08_EA04 r002 unique majority per frame
+F03_N010_RP080_EE08_EA04 r003 unique majority per frame
+F04_N010_RP020_EE08_EA04 r001 unique majority per frame
+F04_N010_RP020_EE08_EA04 r002 unique majority per frame
+F04_N010_RP020_EE08_EA04 r003 unique majority per frame
+F04_N010_RP040_EE08_EA04 r001 unique majority per frame
+F04_N010_RP040_EE08_EA04 r002 unique majority per frame
+F04_N010_RP040_EE08_EA04 r003 unique majority per frame
+F04_N010_RP060_EE08_EA04 r001 unique majority per frame
+F04_N010_RP060_EE08_EA04 r002 unique majority per frame
+F04_N010_RP060_EE08_EA04 r003 unique majority per frame
+F04_N010_RP080_EE04_EA04 r001 read topology for largest order statistic
+F04_N010_RP080_EE04_EA04 r002 read topology for largest order statistic
+F04_N010_RP080_EE04_EA04 r003 read topology for largest order statistic
+F04_N010_RP080_EE06_EA04 r001 unique majority per frame
+F04_N010_RP080_EE06_EA04 r002 unique majority per frame
+F04_N010_RP080_EE06_EA04 r003 unique majority per frame
+F04_N010_RP080_EE08_EA04 r001 unique majority per frame
+F04_N010_RP080_EE08_EA04 r002 unique majority per frame
+F04_N010_RP080_EE08_EA04 r003 unique majority per frame
+F04_N010_RP080_EE08_EA06 r001 unique majority per frame
+F04_N010_RP080_EE08_EA06 r002 unique majority per frame
+F04_N010_RP080_EE08_EA06 r003 unique majority per frame
+F04_N010_RP080_EE08_EA08 r001 unique majority per frame
+F04_N010_RP080_EE08_EA08 r002 unique majority per frame
+F04_N010_RP080_EE08_EA08 r003 unique majority per frame
+F04_N010_RP080_EE08_EA10 r001 unique majority per frame
+F04_N010_RP080_EE08_EA10 r002 unique majority per frame
+F04_N010_RP080_EE08_EA10 r003 unique majority per frame
+F04_N010_RP080_EE10_EA04 r001 unique majority per frame
+F04_N010_RP080_EE10_EA04 r002 unique majority per frame
+F04_N010_RP080_EE10_EA04 r003 unique majority per frame
+F04_N010_RP080_EE12_EA04 r001 unique majority per frame
+F04_N010_RP080_EE12_EA04 r002 unique majority per frame
+F04_N010_RP080_EE12_EA04 r003 unique majority per frame
+F04_N020_RP080_EE08_EA04 r001 unique majority per frame
+F04_N020_RP080_EE08_EA04 r002 unique majority per frame
+F04_N020_RP080_EE08_EA04 r003 unique majority per frame
+F04_N040_RP080_EE08_EA04 r001 unique majority per frame
+F04_N040_RP080_EE08_EA04 r002 unique majority per frame
+F04_N040_RP080_EE08_EA04 r003 unique majority per frame
+F06_N010_RP080_EE08_EA04 r001 unique majority per frame
+F06_N010_RP080_EE08_EA04 r002 unique majority per frame
+F06_N010_RP080_EE08_EA04 r003 unique majority per frame
+F03_N010_RP080_NONASSOC r001 authenticated empty control
+F03_N010_RP080_NONASSOC r002 authenticated empty control
+F03_N010_RP080_NONASSOC r003 authenticated empty control
+F04_N010_RP020_NONASSOC r001 authenticated empty control
+F04_N010_RP020_NONASSOC r002 authenticated empty control
+F04_N010_RP020_NONASSOC r003 authenticated empty control
+F04_N010_RP040_NONASSOC r001 authenticated empty control
+F04_N010_RP040_NONASSOC r002 authenticated empty control
+F04_N010_RP040_NONASSOC r003 authenticated empty control
+F04_N010_RP060_NONASSOC r001 authenticated empty control
+F04_N010_RP060_NONASSOC r002 authenticated empty control
+F04_N010_RP060_NONASSOC r003 authenticated empty control
+F04_N010_RP080_NONASSOC r001 authenticated empty control
+F04_N010_RP080_NONASSOC r002 authenticated empty control
+F04_N010_RP080_NONASSOC r003 authenticated empty control
+F04_N020_RP080_NONASSOC r001 authenticated empty control
+F04_N020_RP080_NONASSOC r002 authenticated empty control
+F04_N020_RP080_NONASSOC r003 authenticated empty control
+F04_N040_RP080_NONASSOC r001 authenticated empty control
+F04_N040_RP080_NONASSOC r002 authenticated empty control
+F04_N040_RP080_NONASSOC r003 authenticated empty control
+F06_N010_RP080_NONASSOC r001 authenticated empty control
+F06_N010_RP080_NONASSOC r002 authenticated empty control
+F06_N010_RP080_NONASSOC r003 authenticated empty control
+PASS 69 complete and largest-excluded component distributions

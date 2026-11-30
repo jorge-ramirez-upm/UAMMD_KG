@@ -1,0 +1,142 @@
+"""Authenticated all-origin center-of-mass MSDs using exact FFT correlation."""
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import json
+from pathlib import Path
+import runpy
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from scipy.fft import rfft, irfft, next_fast_len
+
+HERE = Path(__file__).resolve().parent
+R3 = runpy.run_path(str(HERE.parent/'bond_network_rheology/ANALYZE.txt'))
+DATA = R3['DATA']
+OUT = DATA/'analysis/dynamics/com_transport_v1'
+table, save, need = (R3[key] for key in ('table','save','need'))
+from com_transport import metadata_for
+
+FRAMES = 10_000
+LAGS = np.array(sorted(set(np.geomspace(1,5000,180).round().astype(int)) |
+                       {1,10,100,500,1000,2000,3000,4000,5000}))
+
+
+def squared_displacement(positions, lags):
+    """Mean squared Euclidean displacement over every star and valid origin."""
+    n, stars, dimension = positions.shape
+    lag = np.asarray(lags)
+    need(np.all((lag > 0) & (lag < n)), 'invalid MSD lag')
+    total = np.zeros(len(lag))
+    padding = next_fast_len(2*n-1, real=True)
+    for begin in range(0, stars, 80):
+        block = np.ascontiguousarray(positions[:,begin:begin+80,:].transpose(1,2,0))
+        block -= block.mean(axis=-1,keepdims=True)
+        squared = np.square(block).sum(axis=(0,1))
+        prefix = np.r_[0.,np.cumsum(squared)]
+        fft = rfft(block,n=padding,axis=-1,workers=1)
+        power = (fft.real**2+fft.imag**2).sum(axis=(0,1))
+        dot = irfft(power,n=padding,workers=1)[lag]
+        total += prefix[n-lag]+prefix[n]-prefix[lag]-2*dot
+    return total/((n-lag)*stars)
+
+
+def inspect_beads(path, row, cadence, bounds):
+    # The closure authenticates this large payload. Read metadata and check the
+    # frame byte stride/endpoint using the native v2 binary layout.
+    with path.open('rb') as stream:
+        magic,version,atoms,bonds,*box = struct.unpack('<16sIQQ6d',stream.read(84))
+        need(magic==b'KG_BEADS_BIN_V2\0' and version==2 and
+             np.allclose(box,bounds,rtol=0,atol=1e-12), 'bead header differs from COM')
+        stream.seek(12*atoms+8*bonds,1)
+        start = stream.tell()
+        size = 20+12*atoms
+        marker,first,first_time = struct.unpack('<Iqd',stream.read(20))
+        frames, remainder = divmod(path.stat().st_size-start,size)
+        need(remainder==0 and frames==1000,'bead frame count/size differs')
+        stream.seek(start+size*(frames-1))
+        end_marker,last,last_time = struct.unpack('<Iqd',stream.read(20))
+        need(marker==end_marker==0x4652414d and first==int(row['start_step'])+cadence and last==int(row['end_step']) and
+             abs(first_time-first*.01)<1e-8 and abs(last_time-last*.01)<1e-8, 'bead time grid differs')
+    return atoms
+
+
+def run_history(task):
+    row, binary, scratch = task
+    directory = DATA/row['canonical_directory']
+    need(directory.resolve()==Path(row['original_directory']), 'canonical target differs')
+    pinned = {}
+    receipt_path = directory/'validated.json'
+    R3['pin'](receipt_path,row['receipt_sha256'],pinned)
+    receipt = json.loads(receipt_path.read_bytes())
+    need(receipt['identity']['history_sha256']==row['history_sha256'],'history differs')
+    path = directory/'run.com_trajectory'
+    expected = json.loads(row['output_sha256'])
+    for name in ('run.com_trajectory','run.topology','run.beads.bin'):
+        target = directory/name
+        info = receipt['numerical']['endpoint']['files'][name]
+        need(expected[name]==receipt['output_sha256'][str(target.resolve())]==info['sha256']
+             and target.stat().st_size==info['size'],f'closure binding differs: {target}')
+        pinned[target] = R3['signature'](target)
+    R3['pin'](path,expected[path.name],pinned)
+    meta = metadata_for(path)
+    ids = meta['molecule_ids']
+    need(meta['origin_id']==str(directory.resolve()/'run') and meta['dt']==.01 and
+         meta['origin_step']==int(row['start_step']) and meta['cadence_steps']==10000 and
+         int(row['end_step'])-meta['origin_step']==FRAMES*10000,'COM provenance differs')
+    with (directory/'run.topology').open() as stream:
+        next(stream)
+        label, step, time, _ = next(stream).split()
+        need(label=='FRAME' and int(step)==meta['origin_step']+10000 and
+             abs(float(time)-int(step)*.01)<1e-8,'topology origin differs')
+    n_atoms = inspect_beads(directory/'run.beads.bin',row,100000,meta['box_bounds'])
+    name = row['system_id']+'_'+row['replica']
+    raw = scratch/(name+'.bin')
+    idfile = scratch/(name+'.ids')
+    idfile.write_text(' '.join(map(str,ids)))
+    subprocess.run([str(binary),str(path),str(raw),str(idfile),str(meta['origin_step']),
+                    '10000',str(FRAMES)],check=True)
+    positions = np.memmap(raw,mode='r',dtype=np.float64,shape=(FRAMES,len(ids),3))
+    msd = squared_displacement(positions,LAGS)
+    collective = squared_displacement(positions.mean(axis=1,keepdims=True),LAGS)
+    need(np.isfinite(msd).all() and (msd>0).all(),f'invalid MSD: {name}')
+    del positions
+    raw.unlink()
+    need(all(R3['signature'](p)==sig for p,sig in pinned.items()),'original changed during read')
+    lengths = [hi-lo for lo,hi in zip(meta['box_bounds'][::2],meta['box_bounds'][1::2])]
+    info = dict(system_id=row['system_id'],replica=row['replica'],stars=len(ids),beads=n_atoms,
+                frames=FRAMES,com_stride=100,bead_stride=1000,
+                Lx=lengths[0],Ly=lengths[1],Lz=lengths[2],
+                qmin_x=2*np.pi/lengths[0],qmin_y=2*np.pi/lengths[1],qmin_z=2*np.pi/lengths[2],
+                origin_step=meta['origin_step'],history_sha256=row['history_sha256'],
+                receipt_sha256=row['receipt_sha256'],com_sha256=expected[path.name],
+                topology_sha256=expected['run.topology'],beads_sha256=expected['run.beads.bin'])
+    print(name,'PASS',flush=True)
+    return info,msd,collective
+
+
+def main():
+    need(not OUT.exists() and not OUT.is_symlink() and OUT.parent.resolve()==OUT.parent,
+         'use a fresh canonical COM destination')
+    manifest = table(DATA/'manifests/trajectories.csv')
+    need(len(manifest)==69 and len({(r['system_id'],r['replica']) for r in manifest})==69 and
+         manifest==table(DATA/'analysis/dynamics/bond_kinetics_v1/input_manifest.csv'),'history inventory differs')
+    with TemporaryDirectory(prefix='kg-r4-') as name, ThreadPoolExecutor(max_workers=6) as pool:
+        scratch = Path(name)
+        binary = scratch/'read_com'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        str(HERE/'READ_COM.txt'),'-o',str(binary)],check=True)
+        values = list(pool.map(run_history,[(r,binary,scratch) for r in manifest]))
+    OUT.mkdir()
+    save(OUT/'inputs.csv',[v[0] for v in values])
+    save(OUT/'history_msd.csv',[
+        dict(system_id=info['system_id'],replica=info['replica'],time=int(lag)*100,
+             origins=FRAMES-int(lag),stars=info['stars'],msd=d,collective_msd=c)
+        for info,msd,coll in values for lag,d,c in zip(LAGS,msd,coll)])
+    print('PASS 69 exact all-origin MSDs on authenticated continuous COM coordinates')
+
+
+if __name__=='__main__':
+    main()

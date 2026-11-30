@@ -1,0 +1,11 @@
+test_cluster_weights_and_largest_ties (__main__.Tests) ... ok
+test_diffusion_and_finite_time_mobility (__main__.Tests) ... ok
+test_fft_all_origins_and_periodic_crossings (__main__.Tests) ... ok
+test_figure_regeneration (__main__.Tests) ... ok
+test_production_and_prior_inputs (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 10.281s
+
+OK
+PASS /home/jramirez/UAMMD_KG/data: 45 associating, 24 nonassociating, 184 managed links, zero broken links

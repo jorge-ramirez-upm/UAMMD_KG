@@ -1,0 +1,51 @@
+// Recover largest-component histograms only when the R3 histogram
+// cannot identify a unique majority component in every frame.
+#define main r3_event_scanner
+#include "SCAN.txt"
+#undef main
+
+int main(int argc, char** argv) try {
+  check(argc == 3, "usage: reader topology star_count");
+  const int stars = std::stoi(argv[2]);
+  File topology(argv[1]);
+  std::vector<int> parent(stars + 1), sizes(stars + 1), histogram(stars + 1);
+  int frames = 0;
+  while (char* p = topology.next()) {
+    check(std::string(p, 6) == "FRAME ", "invalid topology frame");
+    p += 6;
+    integer(p);
+    skip_time(p);
+    const int count = integer(p);
+    std::iota(parent.begin(), parent.end(), 0);
+    std::fill(sizes.begin(), sizes.end(), 1);
+    int largest = 1;
+    for (int i = 0; i < count; ++i) {
+      p = topology.next();
+      check(p, "truncated topology");
+      const auto pair = read_pair(p);
+      check(pair.mol_a > 0 && pair.mol_a <= stars && pair.mol_b > 0 &&
+            pair.mol_b <= stars, "invalid star ID");
+      int a = root(parent, pair.mol_a), b = root(parent, pair.mol_b);
+      if (a != b) {
+        if (sizes[a] < sizes[b]) {
+          std::swap(a, b);
+        }
+        parent[b] = a;
+        sizes[a] += sizes[b];
+        largest = std::max(largest, sizes[a]);
+      }
+    }
+    ++histogram[largest];
+    ++frames;
+  }
+  check(frames == 10000, "wrong topology frame count");
+  for (int size = 1; size <= stars; ++size) {
+    if (histogram[size]) {
+      std::cout << size << ' ' << histogram[size] << '\n';
+    }
+  }
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

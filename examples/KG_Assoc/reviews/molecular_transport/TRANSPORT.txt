@@ -1,0 +1,124 @@
+"""Summarize replica MSD, effective mobility and resolved late diffusion."""
+from collections import defaultdict
+from pathlib import Path
+import runpy
+import statistics
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+M = runpy.run_path(str(HERE/'MSD.txt'))
+R3, OUT, DATA = (M[key] for key in ('R3','OUT','DATA'))
+table, save, need = (M[key] for key in ('table','save','need'))
+R1 = runpy.run_path(str(HERE.parent/'rheology_exploratory/ANALYZE.txt'))
+REPS = ('r001','r002','r003')
+WINDOW = (100000,400000)
+MID = 200000
+
+
+def slope(times, values):
+    result = []
+    for k in range(len(times)):
+        first=max(0,min(k-2,len(times)-5))
+        window = slice(first,first+5)
+        result.append(float(np.polyfit(np.log(times[window]),np.log(values[window]),1)[0]))
+    return np.array(result)
+
+
+def diffusion(times, values, start, end):
+    selected = (times>=start)&(times<=end)
+    t,y = times[selected],values[selected]
+    need(len(t)>=4,'too few diffusion fit lags')
+    coefficient, offset = np.polyfit(t,y,1)
+    alpha = np.polyfit(np.log(t),np.log(y),1)[0]
+    return float(coefficient/6), float(alpha), float(offset)
+
+
+def estimate(times, values):
+    first,last = WINDOW
+    full,alpha,offset = diffusion(times,values,first,last)
+    low = diffusion(times,values,first,MID)[0]
+    high = diffusion(times,values,MID,last)[0]
+    endpoints = values[(times>=first)&(times<=last)]/(6*times[(times>=first)&(times<=last)])
+    spread = max(abs(low/full-1),abs(high/full-1)) if full>0 else float('inf')
+    # A finite intercept is allowed if the measured effective mobility is also stable.
+    mobility_variation = max(endpoints)/min(endpoints)-1
+    passed = full>0 and .9<=alpha<=1.1 and spread<=.20 and mobility_variation<=.20
+    return dict(late_fit_D=full,late_fit_alpha=alpha,late_fit_offset=offset,
+                late_first_half_D=low,late_second_half_D=high,relative_D_shift=spread,
+                late_mobility_variation=mobility_variation,pass_late_window=passed)
+
+
+def statistics_fields(key, arrays, index):
+    values = [float(a[index]) for a in arrays]
+    stat = R1['point'](values)
+    return {f'{key}_{k}':v for k,v in stat.items()
+            if k in ('r001','r002','r003','mean','sd','se','ci_low','ci_high')}
+
+
+def main():
+    grouped = defaultdict(dict)
+    for row in table(OUT/'history_msd.csv'):
+        grouped[row['system_id']].setdefault(row['replica'],[]).append(row)
+    systems = {r['system_id']:r for r in table(DATA/'manifests/systems.csv')}
+    manifest = {(r['system_id'],r['replica']):r for r in table(DATA/'manifests/trajectories.csv')}
+    need(set(systems)==set(grouped),'transport system scope differs')
+    (OUT/'curves').mkdir()
+    summary, diagnostics = [], []
+    paired = []
+    for sid, histories in sorted(grouped.items()):
+        r = histories['r001']
+        time = np.array([int(p['time']) for p in r])
+        stars = int(r[0]['stars'])
+        origins = [int(p['origins']) for p in r]
+        for rows in histories.values():
+            need([(int(p['time']),int(p['origins']),int(p['stars'])) for p in rows] ==
+                 list(zip(time,origins,[stars]*len(time))), 'replica COM lag/sampling grid differs')
+        arrays = [np.array([float(x['msd']) for x in histories[name]]) for name in REPS]
+        slopes = [slope(time,v) for v in arrays]
+        ds = [v/(6*time) for v in arrays]
+        fits = [estimate(time,v) for v in arrays]
+        resolved = all(row['pass_late_window'] for row in fits)
+        diag = [dict(system_id=sid,replica=name,**row) for name,row in zip(REPS,fits)]
+        diagnostics.extend(diag)
+        dstat = R1['point']([row['late_fit_D'] for row in fits]) if resolved else {}
+        mean = np.mean(arrays,axis=0)
+        collective = np.mean([[float(x['collective_msd']) for x in histories[name]]
+                              for name in REPS],axis=0)
+        ensemble_slope=slope(time,mean)
+        curves = [dict(time=int(t),origins=origins[i],stars=stars,
+                       **statistics_fields('msd',arrays,i),**statistics_fields('Deff',ds,i),
+                       **statistics_fields('alpha',slopes,i),alpha_of_mean=ensemble_slope[i],
+                       collective_msd=collective[i],collective_fraction=collective[i]/mean[i])
+                  for i,t in enumerate(time)]
+        save(OUT/'curves'/f'{sid}.csv',curves)
+        row = dict(**systems[sid],diffusive_window='resolved' if resolved else 'finite-time mobility',
+                   fit_start=WINDOW[0],fit_end=WINDOW[1],
+                   **{f'D_{k}':dstat.get(k,'') for k in (*REPS,'mean','sd','se','ci_low','ci_high')},
+                   min_fit_alpha=min(f['late_fit_alpha'] for f in fits),
+                   max_fit_alpha=max(f['late_fit_alpha'] for f in fits),
+                   max_relative_D_shift=max(f['relative_D_shift'] for f in fits),
+                   max_late_mobility_variation=max(f['late_mobility_variation'] for f in fits))
+        for t in (10000,100000,400000):
+            c = next(p for p in curves if p['time']==t)
+            for key in ('msd_mean','Deff_mean','Deff_ci_low','Deff_ci_high','alpha_of_mean','collective_fraction'):
+                row[f'{key}_{t}']=c[key]
+        summary.append(row)
+        if systems[sid]['category']=='associating':
+            control = systems[sid]['geometry']+'_NONASSOC'
+            for replica,v in zip(REPS,ds):
+                a,b=(manifest[key,replica] for key in (sid,control))
+                need(all(a[k]==b[k] for k in ('e1_family','e1_sha256','e1_parent')),'unmatched E1')
+                other={int(r['time']):float(r['msd']) for r in grouped[control][replica]}
+                for lag in (10000,100000,400000):
+                    i=np.where(time==lag)[0][0]
+                    paired.append(dict(system_id=sid,control=control,replica=replica,e1_family=a['e1_family'],
+                                       time=lag,ratio=v[i]*6*lag/other[lag]))
+    save(OUT/'system_metrics.csv',summary)
+    save(OUT/'diffusion_diagnostics.csv',diagnostics)
+    save(OUT/'paired_mobility.csv',paired)
+    print(f"PASS 23 MSD ensembles, {sum(r['diffusive_window']=='resolved' for r in summary)} resolved windows")
+
+
+if __name__=='__main__':
+    main()

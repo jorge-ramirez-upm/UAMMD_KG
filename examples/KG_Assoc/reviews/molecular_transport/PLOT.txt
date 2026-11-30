@@ -1,0 +1,106 @@
+"""Small Matplotlib helper for R4 transport and cluster figures."""
+import csv
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+ROOT_SYSTEM='F04_N010_RP080'
+
+
+def read(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def n(rows,k):
+    return np.array([float(r[k]) for r in rows])
+
+
+def positive(x):
+    return np.where(x>0,x,np.nan)
+
+
+def msd(ax,data,entries,which,cfg):
+    for i,(sid,label) in enumerate(entries):
+        rows=read(data/'curves'/f'{sid}.csv')
+        t,y,lo,hi=(n(rows,k) for k in ('time',which+'_mean',which+'_ci_low',which+'_ci_high'))
+        color=cfg['COLORS'][i]
+        valid=(lo>0)&(hi>lo)
+        style='--' if sid.endswith('NONASSOC') else cfg['LINE_STYLE']
+        ax.plot(t,positive(y),color=color,ls=style,lw=1.5,label=label)
+        ax.fill_between(t,positive(lo),positive(hi),where=valid,color=color,alpha=.12)
+    ax.set(xscale='log',yscale='log',xlabel=r'Lag $t$ [$\tau$]',
+           ylabel=r'MSD [$\sigma^2$]' if which=='msd' else r'MSD / $6t$ [$\sigma^2/\tau$]')
+    ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def clusters(axes,data,entries,cfg):
+    distributions=read(data/'cluster_plot.csv')
+    for ax,field,title in zip(axes,('number','star','finite_star'),
+                              ('Number-weighted','Star-weighted','Star-weighted, largest removed')):
+        for i,(sid,label) in enumerate(entries):
+            c=[r for r in distributions if r['system_id']==sid]
+            ax.plot(n(c,'size'),positive(n(c,field)),marker='.',ms=2.1,ls=cfg['LINE_STYLE'],
+                    color=cfg['COLORS'][i],lw=.95,label=label)
+        ax.set(xscale='log',yscale='log',xlabel='Cluster size [stars]',ylabel='Probability',
+               title=title)
+        ax.legend(loc=cfg['LEGEND'],frameon=False,fontsize=cfg['LEGEND_SIZE'])
+
+
+def ea_stats(axes,data,entries,cfg):
+    rows = {r['system_id']:r for r in read(data/'cluster_metrics.csv')}
+    group = [rows[sid] for sid,_ in entries]
+    x = np.array([int(sid[-2:]) for sid,_ in entries])
+    for ax,(field,title) in zip(axes[:2],(('finite_fraction','Stars outside largest'),
+                                         ('mean_finite_size','Mean size, largest removed'))):
+        mean, lo, hi=(n(group,field+s) for s in ('','_lo','_hi'))
+        ax.errorbar(x,mean,yerr=[mean-lo,hi-mean],color=cfg['COLORS'][0],marker='o',capsize=3)
+        ax.set(xlabel=r'$E_a$ [$\epsilon$]',ylabel=title,xticks=x)
+    distances=read(data/'Ea_distribution_distances.csv')
+    ax=axes[2]
+    for i,(field,label) in enumerate((('number','Full number'),('star','Full star'),
+                                      ('finite_star','Finite star'))):
+        for j,ea in enumerate(x):
+            values=n([r for r in distances if int(r['Ea_second'])==ea],field)
+            a=ea+(i-1)*.19
+            ax.vlines(a,min(values),max(values),color=cfg['COLORS'][i],lw=2)
+            ax.scatter(a,np.median(values),color=cfg['COLORS'][i],s=20,
+                       label=label if j==0 else None)
+    ax.set(xlabel=r'$E_a$ [$\epsilon$]',ylabel='Distance to Ea=4 (total variation)',xticks=x)
+    ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def render(script,cfg):
+    plt.rcParams.update({'font.family':cfg['FONT'],'font.size':cfg['FONT_SIZE'],'pdf.fonttype':42})
+    fig,axes=plt.subplots(*cfg['LAYOUT'],squeeze=False,figsize=cfg['SIZE'],layout='constrained')
+    name=cfg['MODE']
+    data=cfg['DATA']
+    if name=='clusters':
+        clusters(list(axes.flat),data,cfg['PANELS'][0][1],cfg)
+        note='Exactly one largest component removed per frame in the right panel. Zero probabilities are masked.'
+    elif name=='ea_clusters':
+        ea_stats(list(axes.flat),data,cfg['PANELS'][0][1],cfg)
+        note='Left and center: nominal 95% history intervals. Right: median and range across history pairs.'
+    else:
+        for ax,(title,entries) in zip(axes.flat,cfg['PANELS']):
+            which='Deff' if name=='effective' else 'msd'
+            msd(ax,data,entries,which,cfg)
+            ax.set_title(title)
+            if name=='effective':
+                ax.axvspan(100000,400000,alpha=.08,color='.3')
+        note='History means and nominal pointwise 95% intervals. Shading omits intervals reaching zero.'
+        if name=='effective':
+            note+=' Gray: late fit window.'
+    for ax in axes.flat:
+        ax.grid(alpha=.15)
+        if cfg['X_LIMITS']:
+            ax.set_xlim(cfg['X_LIMITS'])
+        if cfg['Y_LIMITS']:
+            ax.set_ylim(cfg['Y_LIMITS'])
+    fig.suptitle(cfg['TITLE'])
+    fig.supxlabel(note,fontsize=8)
+    for ext in cfg['FORMATS']:
+        metadata={'CreationDate':None,'ModDate':None} if ext=='pdf' else None
+        fig.savefig(script.with_suffix('.'+ext),dpi=cfg['DPI'],metadata=metadata)
+    plt.close(fig)
