@@ -1,0 +1,16 @@
+PASS 69 authenticated stress inputs, 23 system curves, 15 matched contrasts
+PASS 37 standalone figure entry points rendered in PDF and PNG
+test_estimator_and_signed_data (__main__.Tests) ... ok
+test_every_figure_regenerates_byte_identically (__main__.Tests) ... ok
+test_exact_grid (__main__.Tests) ... ok
+test_existing_directory_refusal (__main__.Tests) ... ok
+test_plot_masks (__main__.Tests) ... ok
+test_replica_and_matched_statistics (__main__.Tests) ... ok
+
+Ran 6 tests in 62.643s
+OK
+
+PASS canonical view: 184 managed links and zero broken links.
+PASS post-analysis reauthentication of all 69 stress files, temperature companions and receipts.
+PASS runtime source digests match publication sources.
+PASS 5 selected figure bundles include colocated scripts, PDFs, PNGs and required CSVs.

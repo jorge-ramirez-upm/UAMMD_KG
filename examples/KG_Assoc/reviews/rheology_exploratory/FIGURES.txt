@@ -1,0 +1,132 @@
+"""Write a dedicated editable entry point and render PDF/PNG for each R1 figure."""
+import argparse
+import csv
+from pathlib import Path
+from pprint import pformat
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3] / 'data/analysis/rheology'
+PLOT_SCRIPT = '''"""Regenerate this figure with python3 {filename}.py.
+
+Input: CURVES/<physical system ID>.csv, from the {version} analysis.
+Lag time in tau and modulus in epsilon/sigma^3. Main panels use replica means;
+diagnostics include r001–r003, their mean, pointwise CIs, and exact pair support.
+Log panels mask nonpositive values and skip CIs touching zero. Signed panels
+preserve signs. See PANELS or SYSTEM below for the plotted physical systems.
+"""
+from pathlib import Path
+from plot_style import render
+
+ANALYSIS_VERSION = {version!r}
+HERE = Path(__file__).resolve().parent
+CURVES = HERE.parent.parent / 'curves'
+TITLE = {title!r}
+PANELS = {panels}
+SYSTEM = {system!r}
+SHOW_INTERVALS = {bars!r}
+X_LIMITS = {xlim!r}
+Y_LIMITS = {ylim!r}
+LATE_START = 100.0
+SIZE = {size!r}
+COLORS = ('#2166ac', '#d55e00', '#008873', '#a25099', '#8f6700',
+          '#4c7593', '#bc4439', '#222222')
+LINE_STYLE = '-'
+CONTROL_STYLE = '--'
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+LEGEND = 'upper right'
+LEGEND_SIZE = 8
+FORMATS = ('pdf', 'png')
+DPI = 180
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def make_figures(output):
+    if output.parent != ROOT or output.resolve(strict=True) != output:
+        raise ValueError('figure output must be a real canonical analysis version')
+    with (output / 'summary.csv').open(newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    groups = {}
+    for row in rows:
+        sid = row['system_id']
+        label = f"Ee={row['Ee']}, Ea={row['Ea']}" if row['Ee'] else 'Control'
+        groups.setdefault(row['geometry'], []).append((sid, label))
+    geometry = sorted(groups)
+    center = 'F04_N010_RP080'
+
+    def base(geometries, label):
+        return [(key + suffix, label(key) + kind) for key in geometries
+                for suffix, kind in (('_EE08_EA04', ' · assoc.'), ('_NONASSOC', ' · ctrl.'))]
+
+    def density(key):
+        return f'ρp={int(key[-3:])/100:.2f}'
+
+    entries = []
+    for index, keys in enumerate((geometry[:4], geometry[4:]), 1):
+        entries.append(('overview', f'Gt_overview_{index}', 'Stress relaxation across geometries',
+                        [(key, groups[key]) for key in keys], '', False))
+    for key in geometry:
+        variants = groups[key]
+        if key == center:
+            energy = [entry for entry in variants if 'EA04' in entry[0] or entry[1] == 'Control']
+            kinetics = [entry for entry in variants if 'EE08' in entry[0] or entry[1] == 'Control']
+            panels = [('Energy series', energy), ('Activation series', kinetics)]
+        else:
+            panels = [(key, variants)]
+        entries.append(('association_vs_control', key, f'{key} · association and control',
+                        panels, '', True))
+    entries.extend([
+        ('energy', 'Gt_vs_Ee', 'Association energy at fixed Ea = 4',
+         [(center, [e for e in groups[center] if 'EA04' in e[0]])], '', True),
+        ('kinetics', 'Gt_vs_Ea', 'Kinetic activation barrier at fixed Ee = 8',
+         [(center, [e for e in groups[center] if 'EE08' in e[0]])], '', True),
+        ('concentration', 'Gt_vs_density', 'Polymer concentration at fixed total density',
+         [('F04 · N = 10 · associating at Ee=8, Ea=4', [e for e in base(
+             [k for k in geometry if k.startswith('F04_N010')], density) if 'EE08' in e[0]]),
+          ('F04 · N = 10 · non-associating', [e for e in base(
+             [k for k in geometry if k.startswith('F04_N010')], density) if e[0].endswith('_NONASSOC')])],
+         '', True),
+        ('architecture', 'Gt_vs_architecture', 'Star architecture at fixed polymer density 0.80',
+         [('Functionality at N = 10', base([k for k in geometry if 'N010_RP080' in k],
+                                           lambda k: f'f={int(k[1:3])}')),
+          ('Arm length at f = 4', base([k for k in geometry if k.startswith('F04_') and k.endswith('RP080')],
+                                      lambda k: f'N={int(k[5:8])}'))], '', True),
+    ])
+    entries.extend(('long_time', r['system_id'], '', [], r['system_id'], True) for r in rows)
+    figures = output / 'figures'
+    figures.mkdir(exist_ok=False)
+    index_rows = []
+    for category, name, title, panels, system, bars in entries:
+        folder = figures / category
+        if not folder.exists():
+            folder.mkdir()
+            shutil.copyfile(HERE / 'PLOT_STYLE.txt', folder / 'plot_style.py')
+        script = folder / f'{name}.py'
+        config = dict(filename=name, version=output.name, title=title, panels=pformat(panels, width=90),
+                      system=system, bars=bars, xlim=(100, 900_000) if system else (.01, 900_000),
+                      ylim=(1e-8, 300), size=(7.8, 8.6) if system else
+                      (11.2, 8) if len(panels) > 2 else (11, 4.65) if len(panels) == 2 else (7.6, 4.8))
+        script.write_text(PLOT_SCRIPT.format(**config))
+        sids = [system] if system else sorted({sid for _, curves in panels for sid, _ in curves})
+        index_rows.append((str(script.relative_to(output)), ';'.join(sids),
+                           'histories;mean;signed CI;support' if system else
+                           'means;selected positive CI' if bars else 'means'))
+    with (figures / 'index.csv').open('x', newline='') as stream:
+        writer = csv.writer(stream, lineterminator='\n')
+        writer.writerow(('script','system_ids','display'))
+        writer.writerows(index_rows)
+    for name, _, _ in index_rows:
+        subprocess.run([sys.executable, str(output / name)], check=True)
+    print(f'PASS {len(entries)} standalone figure entry points rendered in PDF and PNG')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=ROOT / 'exploratory_v1')
+    make_figures(parser.parse_args().output.absolute())

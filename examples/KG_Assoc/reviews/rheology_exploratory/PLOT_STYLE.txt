@@ -1,0 +1,113 @@
+"""Shared rendering primitives for the editable exploratory rheology figures."""
+import csv
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def load(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def series(rows, field):
+    return np.array([float(r[field]) for r in rows])
+
+
+def positive(values):
+    return np.where(values > 0, values, np.nan)
+
+
+def positive_interval(time, low, high):
+    return (time > 0) & (low > 0) & (high >= low)
+
+
+def output(path, figure, formats, dpi):
+    for ext in formats:
+        metadata = {'CreationDate': None, 'ModDate': None} if ext == 'pdf' else None
+        figure.savefig(path.with_suffix('.' + ext), dpi=dpi, metadata=metadata)
+    plt.close(figure)
+
+
+def main_figure(path, config):
+    panels = config['PANELS']
+    fig, axes = plt.subplots((len(panels)+1)//2, 2 if len(panels)>1 else 1,
+                             figsize=config['SIZE'], squeeze=False, layout='constrained')
+    for ax, (title, curves) in zip(axes.flat, panels):
+        for index, (sid, label) in enumerate(curves):
+            rows = load(config['CURVES'] / f'{sid}.csv')
+            time, mean, low, high = (series(rows, k) for k in ('time','mean','ci_low','ci_high'))
+            color = config['COLORS'][index % len(config['COLORS'])]
+            style = config['CONTROL_STYLE'] if sid.endswith('_NONASSOC') else config['LINE_STYLE']
+            ax.plot(positive(time), positive(mean), linestyle=style, marker='.',
+                    markersize=2.2, color=color, lw=1.35, label=label)
+            if config['SHOW_INTERVALS']:
+                eligible = positive_interval(time, low, high) & (np.arange(len(time)) % 16 == 0)
+                ax.errorbar(time[eligible], mean[eligible],
+                            yerr=[mean[eligible]-low[eligible], high[eligible]-mean[eligible]],
+                            fmt='none', color=color, capsize=1.6, alpha=.65, lw=.7)
+        ax.set(xscale='log', yscale='log', xlim=config['X_LIMITS'], ylim=config['Y_LIMITS'],
+               title=title, xlabel=r'Lag time $t$ [$\tau$]', ylabel=r'$G(t)$ [$\epsilon/\sigma^3$]')
+        ax.grid(alpha=.17)
+        ax.legend(loc=config['LEGEND'], frameon=False, fontsize=config['LEGEND_SIZE'], ncol=1)
+    for ax in list(axes.flat)[len(panels):]:
+        ax.set_visible(False)
+    fig.suptitle(config['TITLE'])
+    note = 'Means across three histories. G(t) ≤ 0 and t = 0 are omitted on log axes and retained in CSVs.'
+    if config['SHOW_INTERVALS']:
+        note += '\nBars show selected pointwise 95% intervals wholly above zero.'
+    fig.supxlabel(note, fontsize=8, color='#475569')
+    output(path, fig, config['FORMATS'], config['DPI'])
+
+
+def diagnostic(path, config):
+    sid = config['SYSTEM']
+    rows = load(config['CURVES'] / f'{sid}.csv')
+    fig, (log_ax, signed, support) = plt.subplots(
+        3, 1, figsize=config['SIZE'], sharex=True, layout='constrained',
+        gridspec_kw={'height_ratios': [1, 1.25, .62]})
+    time = series(rows, 'time')
+    mask = time >= config['LATE_START']
+    time = time[mask]
+    mean, low, high = (series(rows, k)[mask] for k in ('mean','ci_low','ci_high'))
+    for index, replica in enumerate(('r001', 'r002', 'r003')):
+        values = series(rows, replica)[mask]
+        color = config['COLORS'][index]
+        log_ax.plot(time, positive(values), config['LINE_STYLE'], color=color, lw=.8,
+                    marker='.', ms=2.1, alpha=.8, label=replica)
+        signed.plot(time, values, config['LINE_STYLE'], color=color, lw=.85, alpha=.8, label=replica)
+    log_ax.plot(time, positive(mean), 'k-', lw=1.5, marker='.', ms=2.4, label='Mean')
+    eligible = positive_interval(time, low, high) & (np.arange(len(time)) % 6 == 0)
+    log_ax.errorbar(time[eligible], mean[eligible],
+                    yerr=[mean[eligible]-low[eligible], high[eligible]-mean[eligible]],
+                    fmt='none', color='black', lw=.7, capsize=1.6, alpha=.65)
+    signed.axhline(0, color='#64748b', lw=.8)
+    signed.fill_between(time, low, high, color='#94a3b8', alpha=.3, label='95% pointwise CI')
+    signed.plot(time, mean, 'k-', lw=1.5, label='Mean')
+    support.step(time, series(rows, 'n_pairs')[mask], where='mid', color='#334155')
+    log_ax.set(yscale='log', ylim=config['Y_LIMITS'], ylabel=r'Positive $G(t)$ [$\epsilon/\sigma^3$]')
+    signed.set_ylabel(r'Signed $G(t)$ [$\epsilon/\sigma^3$]')
+    support.set(xscale='log', yscale='log', xlim=config['X_LIMITS'],
+                xlabel=r'Lag time $t$ [$\tau$]', ylabel='Raw pairs')
+    for ax in (log_ax, signed, support):
+        ax.grid(alpha=.17)
+    log_ax.legend(ncol=4, loc=config['LEGEND'], frameon=False, fontsize=config['LEGEND_SIZE'])
+    signed.legend(ncol=2, loc=config['LEGEND'], frameon=False, fontsize=config['LEGEND_SIZE'])
+    fig.suptitle(f'{sid}\nLate stress relaxation and correlation support')
+    fig.supxlabel('Log panel has gaps at nonpositive estimates. Bars omit intervals reaching zero.\n'
+                  'Signed panel shows all estimates in the displayed lag range. Raw pairs are support.',
+                  fontsize=8, color='#475569')
+    output(path, fig, config['FORMATS'], config['DPI'])
+
+
+def render(path, config):
+    plt.rcParams.update({'font.family': config['FONT'], 'font.size': config['FONT_SIZE'],
+                         'axes.spines.top': False, 'axes.spines.right': False,
+                         'pdf.fonttype': 42})
+    if config['SYSTEM']:
+        diagnostic(path, config)
+    else:
+        main_figure(path, config)
