@@ -1,0 +1,13 @@
+test_censoring (__main__.Checks) ... ok
+test_editable_figures (__main__.Checks) ... ok
+test_reconstruction_and_parallel_edges (__main__.Checks) ... ok
+test_threshold_and_terminal_model (__main__.Checks) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 6.032s
+
+OK
+PASS entire R1 tree matches preserved R2 digests
+PASS R2 fit, ratio and viscosity tables match their published copies
+PASS four portable figure sets with colocated scripts and derived inputs
+PASS /home/jramirez/UAMMD_KG/data: 45 associating, 24 nonassociating, 184 managed links, zero broken links

@@ -1,0 +1,85 @@
+"""Build four figures with editable, colocated Python regeneration scripts."""
+import csv
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE/'ANALYZE.txt'))
+OUT = A['DYNAMICS']
+CENTER = 'F04_N010_RP080'
+SCRIPT = '''"""Regenerate this PDF/PNG with python3 {name}.py.
+
+Reads ../comparison.csv and, for survival, ../central_survival.csv.
+Parameter series cover the three E1 families of F04_N010_RP080. Lifetimes
+and stress-threshold times are in tau, viscosity in epsilon*tau/sigma^3.
+Relative response uses the common Ee=8, Ea=4 reference.
+"""
+from pathlib import Path
+from plot_r3 import render
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+MODE = {name!r}
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+SIZE = {size!r}
+DPI = 170
+COLORS = ('#2166ac', '#ca5725', '#008673', '#925093', '#876500')
+LINE_STYLE = '-'
+LEGEND = 'best'
+FORMATS = ('pdf', 'png')
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def figure_data():
+    # Sample exact per-history Kaplan–Meier step functions on a common
+    # visualization grid. The full step functions remain in survival.csv.
+    import math
+    import statistics
+    from collections import defaultdict
+    data = defaultdict(list)
+    with (OUT/'survival.csv').open() as stream:
+        for r in csv.DictReader(stream):
+            if r['system_id'].startswith(CENTER):
+                data[r['system_id'],r['replica']].append((int(r['life']),float(r['survival'])))
+    grid = sorted({round(10**(i/80)) for i in range(481)})
+    rows = []
+    for sid in sorted({key[0] for key in data}):
+        curves = [data[sid,r] for r in ('r001','r002','r003')]
+        indexes = [0]*3
+        for age in grid:
+            values = []
+            for k, curve in enumerate(curves):
+                while indexes[k]+1 < len(curve) and curve[indexes[k]+1][0] <= age:
+                    indexes[k] += 1
+                if age > curve[-1][0] and curve[-1][1] > 0:
+                    break
+                values.append(curve[indexes[k]][1])
+            if len(values)==3:
+                rows.append(dict(system_id=sid,life=age,mean=statistics.mean(values),
+                                 min_replica=min(values),max_replica=max(values)))
+    A['save'](OUT/'central_survival.csv',rows)
+
+
+def build():
+    figure_data()
+    directory = OUT/'figures'
+    directory.mkdir()
+    (directory/'plot_r3.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+    for name,size in (
+        ('bond_lifetime_vs_Ea',(7.5,4.8)),('bond_survival',(10.5,4.8)),
+        ('network_structure',(10.5,8.1)),('kinetics_stress_viscosity',(10.5,4.9))
+    ):
+        script = directory/f'{name}.py'
+        script.write_text(SCRIPT.format(name=name,size=size))
+        subprocess.run([sys.executable,str(script)],check=True)
+    print('PASS four editable PDF/PNG figure sets')
+
+
+if __name__=='__main__':
+    build()

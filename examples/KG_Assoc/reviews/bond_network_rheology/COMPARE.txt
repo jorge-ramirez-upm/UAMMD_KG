@@ -1,0 +1,73 @@
+"""Join R3 kinetics, topology and R2 by system and by original history."""
+import json
+import math
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE/'ANALYZE.txt'))
+DYN, TOP, RHEO = (A[k] for k in ('DYNAMICS','TOPOLOGY','RHEOLOGY'))
+read, save = A['table'], A['save']
+CENTER = 'F04_N010_RP080'
+THRESHOLD = .01
+
+
+def crossing(rows, field, level=THRESHOLD):
+    late = [(float(r['time']),float(r[field])) for r in rows if float(r['time']) >= 102.4]
+    for (ta,ga),(tb,gb) in zip(late,late[1:]):
+        if ga >= level > gb:
+            return ta+(tb-ta)*(ga-level)/(ga-gb)
+    return ''
+
+
+def prediction(ea):
+    return -math.expm1(-20*math.exp(-ea))
+
+
+def run():
+    metadata = {r['system_id']:r for r in read(A['DATA']/'manifests/systems.csv')}
+    viscosities = {r['system_id']:r for r in read(RHEO/'green_kubo_v1/viscosity.csv')}
+    ratios = {r['system_id']:r for r in read(RHEO/'green_kubo_v1/ratios.csv')}
+    topology = {r['system_id']:r for r in read(TOP/'systems.csv')}
+    metrics = ('lifetime_median','lifetime_1e','turnover_lifetime','occupied_fraction',
+               'mean_active','breaks_per_time','break_hazard','return_1_fraction',
+               'return_10_fraction','return_100_fraction')
+    network = ('largest_fraction','isolated_fraction','intra_fraction','inter','cycle_rank',
+               'parallel_excess')
+    compare = []
+    for row in read(DYN/'systems.csv'):
+        sid = row['system_id']
+        system, eta, net = metadata[sid], viscosities[sid], topology[sid]
+        g = read(RHEO/'exploratory_v1/curves'/f'{sid}.csv')
+        times = [crossing(g,r) for r in ('r001','r002','r003')]
+        stress = A['summarize']([dict(system_id=sid,replica=r,stress_crossing=t)
+                                 for r,t in zip(('r001','r002','r003'),times)])[0]
+        del stress['system_id']
+        q = prediction(float(system['Ea']))
+        compare.append(dict(system_id=sid, geometry=system['geometry'], Ee=system['Ee'],
+                            Ea=system['Ea'], q=q, intrinsic_lifetime_rstar=math.exp(float(system['Ee']))/q,
+                            predicted_Ea_ratio=prediction(4)/q, stress_crossing_mean_curve=crossing(g,'mean'),
+                            **stress, eta=eta['eta'], eta_history_mean=eta['mean'],
+                            eta_lo=eta['ci_low'], eta_hi=eta['ci_high'],
+                            enhancement=ratios[sid]['estimate_ratio'], viscosity_method=eta['method'],
+                            viscosity_reliability=eta['reliability'],
+                            **{k+s:row[k+s] for k in metrics for s in ('','_lo','_hi')},
+                            **{k+s:net[k+s] for k in network for s in ('','_lo','_hi')}))
+    save(DYN/'comparison.csv',compare)
+    ctx = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+               replica_n=3, nominal_t_df=2, RMST_horizon=250000, stress_threshold=THRESHOLD,
+               stress_threshold_start=102.4, time_per_sweep=1,
+               lammps_git_sha=subprocess.check_output(
+                   ['git','-C',str(Path.home()/'lammps'),'rev-parse','feature/associating-stickers'],
+                   text=True).strip(),
+               source_sha256={p.name:A['digest'](p) for p in sorted(HERE.glob('*.txt'))},
+               R1_summary_sha256=A['digest'](RHEO/'exploratory_v1/summary.csv'),
+               R2_viscosity_sha256=A['digest'](RHEO/'green_kubo_v1/viscosity.csv'))
+    (DYN/'provenance.json').write_text(json.dumps(ctx,indent=2)+'\n')
+    print('PASS 15 system-level physics joins')
+
+
+if __name__=='__main__':
+    run()

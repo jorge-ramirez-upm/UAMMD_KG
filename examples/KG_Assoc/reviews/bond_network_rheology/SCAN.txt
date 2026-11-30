@@ -1,0 +1,291 @@
+// CPU-only streaming reconstruction of authenticated campaign events and topology.
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+void check(bool condition, const char* message) {
+  if (!condition) {
+    throw std::runtime_error(message);
+  }
+}
+
+struct File {
+  FILE* stream;
+  std::array<char, 4096> line{};
+  explicit File(const std::string& path) : stream(std::fopen(path.c_str(), "r")) {
+    check(stream, "unable to open stream");
+  }
+  ~File() { std::fclose(stream); }
+
+  char* next() {
+    while (std::fgets(line.data(), line.size(), stream)) {
+      if (line[0] != '#' && line[0] != '\n') {
+        return line.data();
+      }
+    }
+    check(!std::ferror(stream), "stream read error");
+    return nullptr;
+  }
+};
+
+void space(char*& cursor) {
+  while (*cursor == ' ' || *cursor == '\t') {
+    ++cursor;
+  }
+}
+
+int integer(char*& cursor) {
+  space(cursor);
+  check(*cursor >= '0' && *cursor <= '9', "expected integer");
+  int value = 0;
+  do {
+    value = 10 * value + *cursor++ - '0';
+  } while (*cursor >= '0' && *cursor <= '9');
+  return value;
+}
+
+void skip_time(char*& cursor) {
+  space(cursor);
+  while (*cursor && *cursor != ' ' && *cursor != '\t' && *cursor != '\n') {
+    ++cursor;
+  }
+  space(cursor);
+}
+
+struct Pair {
+  int a, b, mol_a, mol_b;
+};
+
+Pair read_pair(char*& cursor) {
+  return {integer(cursor), integer(cursor), integer(cursor), integer(cursor)};
+}
+
+struct Event {
+  int step = 0;
+  char type = 0;
+  Pair pair{};
+};
+
+Event next_event(File& file) {
+  char* cursor = file.next();
+  if (!cursor) {
+    return {};
+  }
+  int step = integer(cursor);
+  skip_time(cursor);
+  char type = *cursor++;
+  check(type == 'C' || type == 'B', "invalid event type");
+  return {step, type, read_pair(cursor)};
+}
+
+int root(std::vector<int>& parent, int node) {
+  while (parent[node] != node) {
+    parent[node] = parent[parent[node]];
+    node = parent[node];
+  }
+  return node;
+}
+
+int main(int argc, char** argv) try {
+  check(argc == 5, "usage: scan map events topology final");
+  std::ifstream input(argv[1]);
+  int start, finish, atoms, stars, stickers, initial;
+  check(bool(input >> start >> finish >> atoms >> stars >> stickers >> initial), "invalid map");
+  check(finish > start && (finish - start) % 10000 == 0, "invalid run duration");
+  std::vector<int> molecule(atoms + 1), partner(atoms + 1), born(atoms + 1);
+  for (int i = 0; i < stickers; ++i) {
+    int atom, mol;
+    check(bool(input >> atom >> mol) && atom > 0 && atom <= atoms &&
+          mol > 0 && mol <= stars && !molecule[atom], "invalid sticker map");
+    molecule[atom] = mol;
+  }
+  for (int i = 0; i < initial; ++i) {
+    int a, b;
+    check(bool(input >> a >> b) && a > 0 && a < b && b <= atoms &&
+          molecule[a] && molecule[b] && !partner[a] && !partner[b], "invalid initial state");
+    partner[a] = b;
+    partner[b] = a;
+    born[a] = -1;
+  }
+
+  auto check_pair = [&](Pair p) {
+    check(p.a > 0 && p.a < p.b && p.b <= atoms && p.mol_a == molecule[p.a] &&
+          p.mol_b == molecule[p.b] && p.mol_a > 0 && p.mol_b > 0, "invalid sticker IDs");
+  };
+
+  File events(argv[2]), topology(argv[3]), final(argv[4]);
+  auto event = next_event(events);
+  int active = initial, previous = start, makes = 0, breaks = 0, left_breaks = 0;
+  int left_end = 0;
+  long long exposure = 0;
+  int duration = (finish - start) / 100;
+  std::vector<int> observed(duration + 1), censored(duration + 1);
+  const std::array<int, 3> gap_limit{1, 10, 100};
+  std::array<long long, 3> eligible{}, returns{};
+  std::unordered_map<std::uint64_t, int> recent;
+  std::vector<std::pair<std::uint64_t, int>> ring;
+  std::size_t oldest = 0;
+  // Discard expired gaps in chunks to bound memory by the short return window.
+  auto advance = [&](int until) {
+    while (event.type && event.step <= until) {
+      check(event.step > start && event.step >= previous && event.step % 100 == 0, "invalid event time");
+      exposure += static_cast<long long>(active) * (event.step - previous);
+      previous = event.step;
+      int now = (event.step - start) / 100;
+      auto p = event.pair;
+      check_pair(p);
+      while (oldest < ring.size() && now - ring[oldest].second > gap_limit.back()) {
+        auto [key, step] = ring[oldest++];
+        auto found = recent.find(key);
+        if (found != recent.end() && found->second == step) {
+          recent.erase(found);
+        }
+      }
+      if (oldest > 65536) {
+        ring.erase(ring.begin(), ring.begin() + oldest);
+        oldest = 0;
+      }
+      std::uint64_t key = (std::uint64_t(p.a) << 32) | p.b;
+      if (event.type == 'C') {
+        check(!partner[p.a] && !partner[p.b], "creation violates valence one");
+        partner[p.a] = p.b;
+        partner[p.b] = p.a;
+        born[p.a] = now;
+        ++active;
+        ++makes;
+        auto found = recent.find(key);
+        if (found != recent.end()) {
+          int gap = now - found->second;
+          check(gap > 0, "same pair transitions twice in one sweep");
+          for (std::size_t j = 0; j < gap_limit.size(); ++j) {
+            if (gap <= gap_limit[j] && found->second <= duration - gap_limit[j]) {
+              ++returns[j];
+            }
+          }
+          recent.erase(found);
+        }
+      } else {
+        check(partner[p.a] == p.b && partner[p.b] == p.a, "break of absent bond");
+        partner[p.a] = partner[p.b] = 0;
+        --active;
+        ++breaks;
+        if (born[p.a] < 0) {
+          ++left_breaks;
+        } else {
+          check(now > born[p.a], "zero-length bond episode");
+          ++observed[now - born[p.a]];
+        }
+        for (std::size_t j = 0; j < gap_limit.size(); ++j) {
+          if (now <= duration - gap_limit[j]) {
+            ++eligible[j];
+          }
+        }
+        recent[key] = now;
+        ring.emplace_back(key, now);
+      }
+      event = next_event(events);
+    }
+  };
+
+  int frames = 0;
+  std::vector<int> seen(atoms + 1), parent(stars + 1), size(stars + 1);
+  std::vector<int> edge_frame((stars + 1) * (stars + 1));
+  std::vector<long long> component_hist(stars + 1);
+  while (char* cursor = topology.next()) {
+    check(std::string(cursor, 6) == "FRAME ", "missing topology frame marker");
+    cursor += 6;
+    int step = integer(cursor);
+    skip_time(cursor);
+    int pairs = integer(cursor);
+    ++frames;
+    check(step == start + 10000 * frames && step <= finish, "unexpected topology cadence");
+    advance(step);
+    check(active == pairs, "topology count differs from event reconstruction");
+    std::iota(parent.begin(), parent.end(), 0);
+    std::fill(size.begin(), size.end(), 1);
+    int intra = 0, unique = 0;
+    for (int i = 0; i < pairs; ++i) {
+      cursor = topology.next();
+      check(cursor, "truncated topology frame");
+      auto p = read_pair(cursor);
+      check_pair(p);
+      check(partner[p.a] == p.b && seen[p.a] != frames, "topology differs from event reconstruction");
+      seen[p.a] = frames;
+      if (p.mol_a == p.mol_b) {
+        ++intra;
+      } else {
+        int low = std::min(p.mol_a, p.mol_b);
+        int high = std::max(p.mol_a, p.mol_b);
+        int& stamp = edge_frame[low * (stars + 1) + high];
+        if (stamp != frames) {
+          stamp = frames;
+          ++unique;
+          int a = root(parent, low), b = root(parent, high);
+          if (a != b) {
+            if (size[a] < size[b]) {
+              std::swap(a, b);
+            }
+            parent[b] = a;
+            size[a] += size[b];
+          }
+        }
+      }
+    }
+    int components = 0, largest = 0, isolated = 0;
+    for (int i = 1; i <= stars; ++i) {
+      if (parent[i] == i) {
+        ++components;
+        largest = std::max(largest, size[i]);
+        isolated += size[i] == 1;
+        ++component_hist[size[i]];
+      }
+    }
+    std::printf("F,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", step, pairs, intra, pairs-intra,
+                pairs-intra-unique, unique-stars+components, components, largest, isolated);
+  }
+  check(frames == (finish - start) / 10000 && !event.type, "incomplete or extra events/topology");
+  exposure += static_cast<long long>(active) * (finish - previous);
+  int final_count = 0;
+  while (char* cursor = final.next()) {
+    auto p = read_pair(cursor);
+    check_pair(p);
+    check(partner[p.a] == p.b && seen[p.a] != -1, "final state differs from reconstructed bonds");
+    seen[p.a] = -1;
+    ++final_count;
+    if (born[p.a] < 0) {
+      ++left_end;
+    } else {
+      ++censored[duration - born[p.a]];
+    }
+  }
+  check(active == final_count && initial == left_breaks + left_end &&
+        initial + makes - breaks == active, "final bond accounting differs");
+  for (int j = 0; j <= duration; ++j) {
+    if (observed[j] || censored[j]) {
+      std::printf("L,%d,%d,%d\n", j, observed[j], censored[j]);
+    }
+  }
+  for (int j = 1; j <= stars; ++j) {
+    if (component_hist[j]) {
+      std::printf("H,%d,%lld\n", j, component_hist[j]);
+    }
+  }
+  for (std::size_t j = 0; j < gap_limit.size(); ++j) {
+    std::printf("R,%d,%lld,%lld\n", gap_limit[j], eligible[j], returns[j]);
+  }
+  std::printf("S,%d,%d,%d,%d,%d,%lld,%d,%d,%d\n", initial, makes, breaks, left_breaks,
+              left_end, exposure, final_count, frames, stickers);
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}
