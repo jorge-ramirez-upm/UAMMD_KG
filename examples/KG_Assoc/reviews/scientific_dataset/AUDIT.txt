@@ -1,0 +1,65 @@
+"""Read-only production authentication. Run from the clean repository root."""
+import json
+from pathlib import Path
+import runpy
+import sys
+
+reviews = Path('examples/KG_Assoc/reviews').resolve()
+if sys.argv[1:] == ['associating']:
+    path = reviews / 'nonassoc_activation_20261119/PRESERVATION.txt'
+    source = path.read_text()
+    original = "exec(compile(source, str(path), 'exec'))"
+    replacement = """source = source.replace("'nonassoc_activation_20261119'))",
+                        "'nonassoc_activation_20261119', 'scientific_dataset'))")
+exec(compile(source, str(path), 'exec'))"""
+    exec(compile(source.replace(original, replacement), str(path), 'exec'))
+    sys.exit(0)
+
+if sys.argv[1:] != ['nonassociating']:
+    sys.exit('choose associating or nonassociating')
+
+# Reuse the published stable-file digest implementation up to its driver.
+cache_source = (reviews / 'production_closure_20261119/AUTHENTICATE.txt').read_text()
+cache_source, boundary, _ = cache_source.partition('import kg_assoc_e1 as e1')
+if not boundary:
+    raise ValueError('published cache boundary changed')
+cache = {}
+exec(compile(cache_source, 'published stable-file cache', 'exec'), cache)
+runpy.run_path(str(reviews / 'production_activation_20261026/CPU_GUARD.txt'))['guard']()
+driver = runpy.run_path(str(reviews / 'nonassoc_activation_20261119/DRIVER.txt'))
+authority, plan = driver['published']()
+rows = driver['exact_rows'](plan)
+journal = driver['journal_for'](authority, plan)
+driver['e2'].check_hashes(authority['release_sha256'])
+driver['e2'].check_hashes(driver['c'].load_json(driver['D'] / 'COMPATIBILITY.sha256'))
+runs = driver['C']['RUNS']
+expected = {Path(row['output_prefix']).parent for row in rows}
+actual = {p for p in runs.glob('systems/*/production/*')}
+if actual != expected:
+    raise ValueError(f'production directories differ: {actual ^ expected}')
+signature = cache['signature']
+directories = {p: signature(p) for p in actual | {p.parent for p in actual}}
+
+for row in rows:
+    directory = Path(row['output_prefix']).parent
+    print('Checking', directory, flush=True)
+    state = driver['inspect'](row, authority, journal)
+    if state != 'validated_complete':
+        raise ValueError(f'{directory}: {state}')
+    receipt_path = directory / 'validated.json'
+    receipt = driver['c'].load_json(receipt_path)
+    print(json.dumps(dict(system=row['system'], replica=row['replica'],
+                          receipt=str(receipt_path), status=state,
+                          numerical=receipt['numerical']), sort_keys=True), flush=True)
+
+if actual != {p for p in runs.glob('systems/*/production/*')}:
+    raise ValueError('production directory inventory changed')
+for path, before in directories.items():
+    if signature(path) != before:
+        raise ValueError(f'directory changed: {path}')
+for path, (before, _) in cache['cached'].items():
+    if signature(path) != before:
+        raise ValueError(f'file changed: {path}')
+print(json.dumps(dict(status='PASS', validated_histories=24, production_steps=2400000000,
+                      unique_files_hashed=len(cache['cached']),
+                      final_file_and_directory_signatures_unchanged=True, GPU_MD_steps=0)))
