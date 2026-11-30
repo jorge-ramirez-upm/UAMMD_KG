@@ -1,0 +1,143 @@
+"""Shared rendering for the editable R2 figure scripts."""
+import csv
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+ETA = r'$\eta$ [$\epsilon\tau/\sigma^3$]'
+G = r'$G(t)$ [$\epsilon/\sigma^3$]'
+TIME = r'Lag time $t$ [$\tau$]'
+
+
+def load(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def numbers(rows, key):
+    return np.array([float(r[key]) for r in rows])
+
+
+def positive(values):
+    return np.where(values > 0, values, np.nan)
+
+
+def time_axis(ax, config):
+    ax.set(xscale='log', xlim=config['X_LIMITS'], xlabel=TIME)
+    ax.grid(alpha=.17)
+
+
+def cumulative(root, estimates, config):
+    panels = config['PANELS']
+    columns = config['COLUMNS']
+    fig, axes = plt.subplots((len(panels)+columns-1)//columns, columns,
+                             figsize=config['SIZE'], squeeze=False, layout='constrained')
+    for ax, (title, entries, limits) in zip(axes.flat, panels):
+        for index, (sid, label) in enumerate(entries):
+            rows = load(root / 'curves' / f'{sid}.csv')
+            t, y = numbers(rows,'time'), numbers(rows,'mean')
+            color = config['COLORS'][index]
+            style = '--' if sid.endswith('NONASSOC') else '-'
+            ax.plot(t[1:], y[1:], color=color, lw=1.5, ls=style, label=label)
+            est = estimates[sid]
+            cutoff = float(est['cutoff'])
+            ax.scatter(cutoff, float(est['numerical']), color=color, s=16, zorder=4)
+            if est['method'] == 'exponential':
+                ax.axhline(float(est['eta']), color=color, ls=':', lw=.85, alpha=.65)
+        ax.set(title=title, ylabel=ETA, ylim=limits)
+        ax.axhline(0, color='.45', lw=.6)
+        time_axis(ax, config)
+        ax.legend(frameon=False, fontsize=config['LEGEND_SIZE'], loc=config['LEGEND'])
+    fig.suptitle(config['TITLE'])
+    fig.supxlabel('Means across three histories. Dots mark the cutoff. Dotted levels are tail-corrected totals.',
+                  fontsize=8)
+    return fig
+
+
+def summary(estimates, config):
+    fig, axes = plt.subplots(1, 2, figsize=config['SIZE'], layout='constrained',
+                             gridspec_kw={'width_ratios': [1.4, 1]})
+    for i, ax in enumerate(axes):
+        rows = sorted((row for row in estimates.values() if
+                       (row['method'] == 'exponential') == bool(i)), key=lambda r: float(r['eta']))
+        for j, row in enumerate(rows):
+            color = config['COLORS'][1 if row['category'] == 'associating' else 0]
+            low, high = (float(row[k]) for k in ('ci_low','ci_high'))
+            a, b = (float(row[k]) for k in ('sensitivity_low','sensitivity_high'))
+            ax.hlines(j, low, high, color=color, alpha=.45, lw=1.8)
+            ax.hlines(j, a, b, color=color, lw=3.4)
+            ax.scatter(float(row['eta']), j, color=color, s=21, zorder=3)
+            if i:
+                ax.scatter(float(row['mean']), j, color=color, marker='x', s=25, zorder=3)
+        ax.set(yticks=range(len(rows)), yticklabels=[r['system_id'] for r in rows],
+               xlabel=ETA, title=('Direct estimates', 'Extrapolated estimates')[i])
+        ax.tick_params(axis='y', labelsize=8)
+        ax.grid(axis='x', alpha=.18)
+    axes[0].set_xscale('log')
+    axes[1].axvline(0, color='.5', lw=.7)
+    fig.suptitle('Green–Kubo viscosity estimates by system')
+    fig.supxlabel('Dots: best estimates. Thin lines: nominal history intervals. Thick lines: sensitivity ranges.\n'
+                  'Crosses: mean of the independent history fits, which centers extrapolated history intervals.',
+                  fontsize=8)
+    return fig
+
+
+def fit_panel(root, est, config):
+    sid = config['SYSTEM']
+    data = load(root / 'tail_stress' / f'{sid}.csv')
+    visc = load(root / 'curves' / f'{sid}.csv')
+    times = numbers(data, 'time')
+    x_min, x_max = config['X_LIMITS']
+    shown = (times >= x_min) & (times <= x_max)
+    t = times[shown]
+    g, eta = numbers(data, 'mean')[shown], numbers(visc, 'mean')[shown]
+    start, end, tc, tau, a, base, tail = (float(est[k]) for k in
+        ('start','end','cutoff','tau','amplitude','numerical','tail'))
+    fig, axes = plt.subplots(3, 1, figsize=config['SIZE'], sharex=True, layout='constrained')
+    log_ax, signed, integral = axes
+    x = np.geomspace(start, config['X_LIMITS'][1], 260)
+    for ax in axes:
+        time_axis(ax, config)
+        ax.axvspan(start, end, color='#cbd5e1', alpha=.50)
+        ax.axvline(tc, color='.4', lw=.85, ls='--')
+    for index, r in enumerate(('r001','r002','r003')):
+        y = numbers(data, r)[shown]
+        color = config['COLORS'][index]
+        log_ax.plot(t, positive(y), color=color, lw=.75, alpha=.7)
+        signed.plot(t, y, color=color, lw=.75, alpha=.75, label=r)
+        integral.plot(t, numbers(visc, r)[shown], color=color, lw=.75, alpha=.75)
+    log_ax.plot(t, positive(g), 'k-', lw=1.4, label='Measured mean')
+    log_ax.plot(x, a*np.exp(-x/tau), color='#ae341f', ls='--', lw=1.4, label='Exponential')
+    log_ax.set(yscale='log', ylim=config['G_LIMITS'], ylabel=G)
+    signed.plot(t, g, 'k-', lw=1.3, label='Mean')
+    signed.axhline(0, color='.45', lw=.7)
+    signed.set(ylabel='Signed ' + G, ylim=config['SIGNED_LIMITS'])
+    integral.plot(t, eta, 'k-', lw=1.4, label='Measured integral')
+    after = np.linspace(tc, config['X_LIMITS'][1], 200)
+    integral.plot(after, base+tail*(1-np.exp(-(after-tc)/tau)), color='#ae341f',
+                  lw=1.5, label='Measured + model tail')
+    integral.axhline(float(est['eta']), color='#ae341f', ls=':', lw=1)
+    integral.set_ylabel(ETA)
+    for ax in axes:
+        ax.legend(frameon=False, fontsize=config['LEGEND_SIZE'], loc=config['LEGEND'])
+    fig.suptitle(sid + '\nTerminal extrapolation')
+    fig.supxlabel('Shaded: fit window. Dashed vertical: matching lag. Log G panel has gaps at nonpositive values.',
+                  fontsize=8)
+    return fig
+
+
+def render(path, config):
+    plt.rcParams.update({'font.family':config['FONT'], 'font.size':config['FONT_SIZE'], 'pdf.fonttype':42})
+    root = config['DATA']
+    estimates = {r['system_id']: r for r in load(root / 'viscosity.csv')}
+    if config['SYSTEM']:
+        figure = fit_panel(root, estimates[config['SYSTEM']], config)
+    elif config['PANELS']:
+        figure = cumulative(root, estimates, config)
+    else:
+        figure = summary(estimates, config)
+    for extension in config['FORMATS']:
+        metadata = {'CreationDate':None, 'ModDate':None} if extension == 'pdf' else None
+        figure.savefig(path.with_suffix('.'+extension), dpi=config['DPI'], metadata=metadata)
+    plt.close(figure)

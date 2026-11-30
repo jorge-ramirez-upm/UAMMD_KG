@@ -1,0 +1,14 @@
+test_early_oscillations_on_real_data (__main__.Tests) ... ok
+test_history_statistics_and_cutoff (__main__.Tests) ... ok
+test_model_integral_and_independent_fit (__main__.Tests) ... ok
+test_preservation (__main__.Tests) ... ok
+test_reproducible_independent_figures (__main__.Tests) ... ok
+test_signed_nonuniform_trapezoid_includes_zero (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 13.317s
+
+OK
+PASS 69 stress, thermo and completion digests and original receipts reauthenticated after R2
+PASS entire R1 tree SHA256 inventory unchanged
+PASS /home/jramirez/UAMMD_KG/data: 45 associating, 24 nonassociating, 184 managed links, zero broken links

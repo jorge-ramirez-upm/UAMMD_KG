@@ -1,0 +1,24 @@
+system_id,lower,cutoff,upper,reliability,reason
+F03_N010_RP080_EE08_EA04,7864.32,10485.76,15728.64,moderate,Cumulative mean is flat after the f=3 associated decay but replica spread is substantial.
+F03_N010_RP080_NONASSOC,1310.72,2621.44,5242.88,good,The early rise ends near 1300 and later cumulative drift is small until pair support falls.
+F04_N010_RP020_EE08_EA04,5242.88,7864.32,10485.76,good,The rise has nearly ended by 5200 and the mean varies little through 10500.
+F04_N010_RP020_NONASSOC,983.04,1966.08,3932.16,good,Small modulus after the early decay and a broad stable integral.
+F04_N010_RP040_EE08_EA04,7864.32,10485.76,15728.64,good,Broad region of weak integral drift following the main relaxation.
+F04_N010_RP040_NONASSOC,1310.72,2621.44,5242.88,good,The integral is stable across the first post-decay region.
+F04_N010_RP060_EE08_EA04,5242.88,7864.32,10485.76,good,Broad plateau around 60 before the later noisy drift.
+F04_N010_RP060_NONASSOC,1310.72,2621.44,5242.88,good,Post-decay mean is close to 15 throughout this interval.
+F04_N010_RP080_EE04_EA04,983.04,1966.08,3932.16,good,The mean stabilizes after the short weak-association relaxation.
+F04_N010_RP080_EE06_EA04,3932.16,5242.88,7864.32,good,Stationary-looking cumulative region before late replica dispersion grows.
+F04_N010_RP080_EE08_EA04,7864.32,10485.76,15728.64,good,The mean integral is stable after the modulus has nearly relaxed.
+F04_N010_RP080_EE08_EA06,31457.28,41943.04,52428.8,moderate,The late rise slows markedly and the residual cutoff dependence is reported.
+F04_N010_RP080_EE08_EA08,,73400.32,,moderate,The modulus stays positive and the integral still rises near the end of the coherent decay.
+F04_N010_RP080_EE08_EA10,,146800.64,,poorly constrained,All histories retain a positive signal but observed decay rates and amplitudes differ.
+F04_N010_RP080_EE10_EA04,31457.28,41943.04,62914.56,moderate,The integral flattens after the positive decay and later histories become noisy.
+F04_N010_RP080_EE12_EA04,,73400.32,,poorly constrained,The pooled modulus decays but histories diverge sharply and r002 remains high.
+F04_N010_RP080_NONASSOC,2621.44,5242.88,10485.76,good,The remaining positive signal adds little after the main rise.
+F04_N020_RP080_EE08_EA04,10485.76,15728.64,20971.52,moderate,The integral is stable within the window and late replica scatter grows.
+F04_N020_RP080_NONASSOC,5242.88,7864.32,10485.76,good,The main rise ends and the mean remains near 45 to 46.
+F04_N040_RP080_EE08_EA04,26214.4,36700.16,41943.04,moderate,The long-arm integral flattens only at late times and slow conformations remain possible.
+F04_N040_RP080_NONASSOC,15728.64,20971.52,31457.28,moderate,The cumulative mean stabilizes after its comparatively long control decay.
+F06_N010_RP080_EE08_EA04,20971.52,26214.4,36700.16,moderate,The stable region follows a coherent negative lobe that reduces the earlier maximum.
+F06_N010_RP080_NONASSOC,1310.72,2621.44,5242.88,good,The mean fluctuates near 24 after the short control decay.
