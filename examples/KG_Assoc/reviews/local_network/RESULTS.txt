@@ -1,0 +1,111 @@
+"""R6c history-level summaries and deterministic figure publication."""
+import os
+from collections import defaultdict
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R6C.txt'))
+S = runpy.run_path(str(HERE.parent/'connectivity_scattering/RESULTS.txt'))
+CENTRAL = 'F04_N010_RP080_'
+SLOW = (CENTRAL+'EE08_EA10',CENTRAL+'EE12_EA04')
+KEYS = dict(curves=('time','frame','category'), reconstruction=('time','frame'),
+            detachment=('time','lower_tau'), neighbor_count=('time','origin_neighbors'))
+
+
+def summarize(valid,name):
+    keys = KEYS[name]
+    groups = defaultdict(list)
+    for path,receipt in valid:
+        for row in R['table'](path/(name+'.csv')):
+            system = receipt['history']['system_id']
+            groups[(system,*(row[k] for k in keys))].append(row)
+    result = []
+    for key,rows in sorted(groups.items()):
+        record = dict(zip(('system',*keys),key),histories=len(rows))
+        for field in rows[0]:
+            if field not in keys:
+                values = [float(r[field]) for r in rows if r[field]]
+                record.update(S['stats'](field,values))
+        result.append(record)
+    return result
+
+
+def report(path,valid,curves,mode):
+    pick = {(r['system'],r['time'],r['frame'],r['category']):r for r in curves}
+    lines = ['# R6c local-network-relative relaxation','',
+             f'Analyzed {len(valid)} independent production histories in {mode} mode.',
+             'The local reference subtracts mean translation of the distinct post-sweep origin '
+             'neighbors, held fixed through subsequent exchanges. Internal deformation and rotation '
+             'can still contribute. Local category fractions use initially attached observations.',
+             'For category A the three frame averages use identical observations. Reported '
+             'conditional means and intervals use independent histories as the units. '
+             'A contribution share is computed per history, then averaged.','',
+             '## Central slow systems','',
+             '| System | Lag (τ) | Frame | A Fs (q=0.333) | A Fs (q=0.68) | A Fs (q=1) | A MSD | C population | C share of MSD |',
+             '|---|---:|---|---:|---:|---:|---:|---:|---:|']
+    fmt = lambda x: '—' if x is None else f'{x:.4g}'
+    for sid in SLOW:
+        for t in ('1000','10000','100000'):
+            for frame in R['FRAMES']:
+                a = pick.get((sid,t,frame,'A'))
+                if a is None:
+                    continue
+                c = pick[sid,t,frame,'C']
+                values = [a['F_'+q+'_mean'] for q in R['Q']]
+                values += [a['MSD_mean'],c['P_mean'],c['MSD_fraction_mean']]
+                lines.append('| '+' | '.join((sid.removeprefix(CENTRAL),t,frame,*map(fmt,values)))+' |')
+    lines += ['', '## Interpretation','',
+              'Compare class A local and global scattering at matched q and lag. Decay that '
+              'survives subtraction indicates displacement relative to the selected neighbors. '
+              'For detachment, compare the C population with its MSD share and inspect the '
+              'three-history spread and residence bins. Category C includes attached portions '
+              'of intervals and the weighted decomposition is observational.']
+    if mode=='smoke':
+        lines += ['', 'Single-history smoke. Ensemble interpretation awaits the complete run.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root,valid,config):
+    target = root/'results'
+    identities = {r['history']['history_sha256']:r['outputs'] for _,r in valid}
+    if target.exists():
+        seal = R['read_json'](target/'complete.json')
+        R['need'](target.resolve()==target and seal['histories']==identities and
+                  all(R['digest'](target/n)==v for n,v in seal['files'].items()),'results seal differs')
+        return
+    with tempfile.TemporaryDirectory(dir=root,prefix='.publish-') as name:
+        pending = Path(name)/'results'
+        pending.mkdir()
+        for key in KEYS:
+            rows = summarize(valid,key)
+            R['save'](pending/f'ensemble_{key}.csv',rows)
+            if key=='curves':
+                curves = rows
+        report(pending/'report.md',valid,curves,config['mode'])
+        figures = pending/'figures'
+        figures.mkdir()
+        systems = sorted({r['system'] for r in curves})
+        focus = [s for s in SLOW if s in systems]
+        central = [s for s in systems if s.startswith(CENTRAL)]
+        plots = (
+            ('retaining_scattering','F',focus), ('retaining_msd','A',central),
+            ('local_conditional_scattering','local',focus), ('conditional_msd','MSD',focus),
+            ('weighted_msd','weighted_MSD',focus), ('msd_shares','MSD_fraction',central),
+            ('detached_residence','residence',focus), ('all_systems','MSD_fraction',systems),
+        )
+        template = (HERE/'PLOT.txt').read_text()
+        for title,kind,selected in plots:
+            if not selected:
+                continue
+            plot = figures/(title+'.py')
+            plot.write_text('"""Regenerate PDF and PNG from parent-directory ensemble CSVs."""\n'
+                            f'KIND = {kind!r}\nSYSTEMS = {selected!r}\n'+template)
+            subprocess.run([sys.executable,str(plot)],cwd=figures,check=True)
+        files = {str(p.relative_to(pending)):R['digest'](p)
+                 for p in pending.rglob('*') if p.is_file()}
+        R['B']['atomic_json'](pending/'complete.json',dict(histories=identities,files=files))
+        os.rename(pending,target)

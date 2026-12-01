@@ -1,0 +1,142 @@
+// Included after the R6b replay types. Distinct neighbors are indexed at saved origins.
+struct Neighborhoods {
+  std::vector<std::size_t> offsets{0};
+  std::vector<int> neighbors;
+  std::vector<int> detached_tau;
+  void snapshot(const Network& network, int tick) {
+    for (int i=0; i<network.stars; ++i) {
+      for (const auto& entry : network.neighbors[i]) {
+        neighbors.push_back(entry.first);
+      }
+      offsets.push_back(neighbors.size());
+      const auto& s=network.state[i];
+      detached_tau.push_back(s.residence+(s.attached ? 0 : tick-s.last_transition));
+    }
+  }
+};
+
+Neighborhoods index_at_origin;
+
+struct Moment {
+  long long n=0;
+  std::array<double,3> msd{}, fs{};
+  void add(const std::array<double,3>& square, const std::array<double,3>& scattering) {
+    ++n;
+    for (int j=0; j<3; ++j) {
+      msd[j]+=square[j];
+      fs[j]+=scattering[j];
+    }
+  }
+  void write() const {
+    std::cout << ',' << n;
+    for (auto v : msd) std::cout << ',' << v;
+    for (auto v : fs) std::cout << ',' << v;
+    std::cout << '\n';
+  }
+};
+
+Vec difference(const Vec& a,const Vec& b) {
+  return {a[0]-b[0],a[1]-b[1],a[2]-b[2]};
+}
+
+double square(const Vec& v) {
+  return v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+}
+
+Vec local_displacement(const std::vector<Vec>& xyz,std::size_t start,std::size_t end,
+                       std::size_t origin,int star,const Neighborhoods& index) {
+  const auto lo=index.offsets[origin],hi=index.offsets[origin+1];
+  Vec relative=difference(xyz[end+star],xyz[start+star]), shared{};
+  for (auto j=lo; j<hi; ++j) {
+    const auto neighbor=index.neighbors[j];
+    const auto delta=difference(xyz[end+neighbor],xyz[start+neighbor]);
+    for (int d=0; d<3; ++d) shared[d]+=delta[d];
+  }
+  for (int d=0; d<3; ++d) relative[d]-=shared[d]/(hi-lo);
+  return relative;
+}
+
+double angular(const Vec& dx,double q) {
+  const double k=q/std::sqrt(3.);
+  return std::cos(k*dx[0])*std::cos(k*dx[1])*std::cos(k*dx[2]);
+}
+
+struct Moments {
+  std::array<Moment,3> all{},eligible{};
+  Moment total,local_total;
+  std::map<int,Moment> degree;
+  std::array<Moment,7> residence{};
+  std::array<long long,5> detach{};
+};
+
+void measure_local(const std::vector<State>& states,const std::vector<Vec>& xyz,
+                   const std::vector<Vec>& mean,int stars,int frames,
+                   const std::vector<int>& lags,const std::array<double,3>& qs) {
+  const auto& index=index_at_origin;
+  std::vector<Moments> output(lags.size());
+  constexpr std::array<int,6> thresholds{1,100,200,1000,10000,100000};
+#pragma omp parallel for schedule(dynamic,1)
+  for (int l=0; l<static_cast<int>(lags.size()); ++l) {
+    const int lag=lags[l];
+    auto& out=output[l];
+    for (int t=0; t<frames-lag; ++t) {
+      const auto start=std::size_t(t)*stars,end=start+std::size_t(lag)*stars;
+      const auto drift=difference(mean[t+lag],mean[t]);
+      for (int i=0; i<stars; ++i) {
+        const auto a=start+i,b=end+i;
+        const int c=category(states[a],states[b]);
+        const auto lab=difference(xyz[b],xyz[a]);
+        std::array<double,3> msd{square(lab),square(difference(lab,drift)),0};
+        std::array<double,3> fs{};
+        out.total.add(msd,{});
+        const auto neighbors=index.offsets[a+1]-index.offsets[a];
+        if (neighbors) {
+          const auto dx=local_displacement(xyz,start,end,a,i,index);
+          msd[2]=square(dx);
+          for (int j=0; j<3; ++j) fs[j]=angular(dx,qs[j]);
+          out.local_total.add(msd,fs);
+          out.eligible[c].add(msd,fs);
+          if (c==0) out.degree[neighbors].add(msd,fs);
+        }
+        out.all[c].add({msd[0],msd[1],0},{});
+        if (c==2) {
+          const int residence=index.detached_tau[b]-index.detached_tau[a];
+          const auto bin=std::upper_bound(thresholds.begin(),thresholds.end(),residence)
+                         -thresholds.begin();
+          out.residence[bin].add(msd,{});
+          out.detach[0]+=!states[a].attached;
+          out.detach[1]+=states[a].attached;
+          out.detach[2]+=states[b].attached;
+          out.detach[3]+=states[b].attach-states[a].attach;
+          out.detach[4]+=states[b].detach-states[a].detach+!states[a].attached;
+        }
+      }
+    }
+  }
+  std::cout << std::setprecision(17);
+  for (std::size_t i=0; i<lags.size(); ++i) {
+    const auto& out=output[i];
+    const int lag=lags[i];
+    for (int j=0; j<3; ++j) {
+      std::cout << "all," << lag << ',' << j;
+      out.all[j].write();
+      std::cout << "eligible," << lag << ',' << j;
+      out.eligible[j].write();
+    }
+    std::cout << "total," << lag << ",0";
+    out.total.write();
+    std::cout << "total," << lag << ",1";
+    out.local_total.write();
+    for (const auto& [n,moment] : out.degree) {
+      std::cout << "degree," << lag << ',' << n;
+      moment.write();
+    }
+    for (std::size_t j=0; j<out.residence.size(); ++j) {
+      std::cout << "residence," << lag << ',' << j;
+      out.residence[j].write();
+    }
+    std::cout << "detach," << lag << ",0";
+    for (auto n : out.detach) std::cout << ',' << n;
+    std::cout << '\n';
+  }
+}

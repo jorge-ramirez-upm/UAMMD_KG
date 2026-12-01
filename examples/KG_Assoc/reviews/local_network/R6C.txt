@@ -1,0 +1,209 @@
+"""R6c CPU fixed-neighborhood relaxation and connectivity-conditioned MSD."""
+import csv
+import math
+from pathlib import Path
+import runpy
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+OLD = HERE.parent/'connectivity_scattering'
+B = runpy.run_path(str(OLD/'R6B.txt'))
+need, digest, table, save, read_json = (B[k] for k in ('need','digest','table','save','read_json'))
+Q, TIMES, DYNAMICS = (B[k] for k in ('Q','TIMES','DYNAMICS'))
+OUT = DYNAMICS/'local_network_relaxation_v1'
+SMOKE = DYNAMICS/'local_network_relaxation_v1_smoke'
+FRAMES = ('lab','com_subtracted','local')
+PRODUCTS = ('curves.csv','reconstruction.csv','detachment.csv','neighbor_count.csv')
+
+
+def build(reader,reducer):
+    # Instrument the sealed R6b source in scratch. Every hook must match exactly once.
+    source = (OLD/'REDUCE.txt').read_text()
+    hooks = {
+        '  bool attached=false;': '\n  int residence=0,last_transition=0;\n  bool attached=false;',
+        'bool make, bool seed) {': 'bool make, bool seed, int tick) {',
+        '    auto& encountered=': '''    if (!seed && was_attached!=s.attached) {
+      if (!was_attached) s.residence+=tick-s.last_transition;
+      s.last_transition=tick;
+    }
+    auto& encountered=''',
+        'std::vector<State> replay(': '#include "LOCAL.txt"\n\nstd::vector<State> replay(',
+        'bool make,bool seed) {': 'bool make,bool seed,int tick) {',
+        ',make,seed);': ',make,seed,tick);',
+        'apply(a,b,true,true);': 'apply(a,b,true,true,0);',
+        'apply(event.pair.a,event.pair.b,make,false);':
+            'apply(event.pair.a,event.pair.b,make,false,(event.step-start)/100);',
+        '    states.insert': '    index_at_origin.snapshot(network,(at-start)/100);\n    states.insert',
+    }
+    for anchor,replacement in hooks.items():
+        need(source.count(anchor)==(2 if anchor==',make,seed);' else 1),
+             f'incompatible R6b hook: {anchor}')
+        source = source.replace(anchor,replacement)
+    anchor = '  std::vector<Phase> phases(states.size());'
+    need(source.count(anchor)==1,'missing reduction hook')
+    source = source[:source.index(anchor)] + '''  measure_local(states,positions,mean,stars,frames,lags,qs);
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\\n';
+  return 1;
+}
+'''
+    generated = reducer.with_suffix('.cpp')
+    generated.write_text(source)
+    subprocess.run([*B['CXX'],str(B['R6']['READER']),'-o',str(reader)],check=True)
+    subprocess.run([*B['CXX'],'-fopenmp','-I',str(HERE),'-I',
+                    str(HERE.parent/'bond_network_rheology'),str(generated),'-o',str(reducer)],check=True)
+
+
+def preflight(smoke):
+    inputs,config = B['preflight'](smoke)
+    seal = read_json(B['OUT']/'results/complete.json')
+    msd = DYNAMICS/'com_transport_v1/history_msd.csv'
+    control = {}
+    for r in table(msd):
+        t = int(r['time'])
+        if t in TIMES:
+            control.setdefault((r['system_id'],r['replica']),{})[t] = [
+                float(r['msd']),float(r['msd'])-float(r['collective_msd'])]
+    selected = []
+    for row,job in inputs:
+        match = B['completed'](B['OUT'],job)
+        need(match and match[1]['outputs']==seal['histories'][job['history_sha256']],
+             'R6b completion differs from seal')
+        selected.append((row,dict(job,r6b_attempt=str(match[0]),r6b_outputs=match[1]['outputs'],
+                                  r4_msd=control[job['system_id'],job['replica']])))
+    # JSON object keys must round-trip identically for authenticated resume.
+    for _,job in selected:
+        job['r4_msd'] = {str(t):v for t,v in job['r4_msd'].items()}
+    axes = config['orientation_axes']
+    s = 1/math.sqrt(3)
+    need(all(abs(x-s)<1e-14 for x in axes[0][:1]) and
+         all(abs(abs(x)-s)<1e-14 and axis[0]>0 for axis in axes for x in axis) and
+         {(axis[1]>0,axis[2]>0) for axis in axes}=={(a,b) for a in (True,False) for b in (True,False)}
+         and config['orientation_weights']==[.25]*4,'unexpected angular quadrature')
+    config.update(inputs=[j for _,j in selected],r4_msd_sha256=digest(msd),
+                  residence_bins_tau=[0,1,100,200,1000,10000,100000],
+                  local_frame='fixed distinct post-sweep origin neighbors')
+    config['sources'].update({str(p.relative_to(B['R6']['REPO'])):digest(p)
+                              for p in sorted(HERE.glob('*.txt'))})
+    return selected,config
+
+
+def ratio(a,b):
+    return a/b if b else None
+
+
+def parse(raw,job,attempt):
+    prior = Path(job['r6b_attempt'])
+    for name,value in job['r6b_outputs'].items():
+        need(digest(prior/name)==value['sha256'],'R6b input changed')
+    pop = {(int(r['time']),r['category']):r for r in table(prior/'populations.csv')}
+    scattering = {(int(r['time']),r['category'],r['frame'],r['q']):r
+                  for r in table(prior/'curves.csv')}
+    moments = {}
+    degree, residence, rows, checks = [],[],[],[]
+    with raw.open() as stream:
+        events,*records = csv.reader(stream)
+    need(events[0]=='events' and dict(zip(B['EVENTS'],map(int,events[1:])))==job['expected'],
+         'ordered replay disagrees with R6')
+    for kind,lag,key,n,*values in records:
+        t,k,n = int(lag)*100,int(key),int(n)
+        v = list(map(float,values))
+        need(n>=0 and all(math.isfinite(x) for x in v),'invalid reduction')
+        moments[kind,t,k] = (n,v)
+    for t in TIMES:
+        n,total = moments['total',t,0]
+        eligible,local = moments['total',t,1]
+        need(n==(B['COM_FRAMES']-t//100)*job['stars'] and
+             sum(moments['eligible',t,k][0] for k in range(3))==eligible,'invalid normalization')
+        for f,frame in enumerate(FRAMES):
+            denom = eligible if f==2 else n
+            target = local[2] if f==2 else total[f]
+            all_moments = [moments['eligible' if f==2 else 'all',t,k] for k in range(3)]
+            summed = sum(v[f] for _,v in all_moments)
+            need(sum(c for c,_ in all_moments)==denom and
+                 math.isclose(summed,target,rel_tol=1e-10,abs_tol=1e-10),'MSD partition differs')
+            r4 = job['r4_msd'].get(str(t))
+            reference = r4[f] if r4 and f<2 else None
+            observed = ratio(target,denom)
+            if reference is not None:
+                need(math.isclose(reference,observed,rel_tol=2e-7,abs_tol=2e-7),'MSD differs from R4')
+            checks.append(dict(time=t,frame=frame,n=denom,eligible_fraction=eligible/n,
+                               MSD=observed,reconstructed=ratio(summed,denom),R4_MSD=reference))
+            for k,category in enumerate('ABC'):
+                c,v = all_moments[k]
+                p = pop[t,category]
+                if f<2:
+                    need(c==int(p['observations']),'A/B/C support differs from R6b')
+                else:
+                    expected = int(p['observations'])-(int(p['initially_detached']) if k==2 else 0)
+                    need(c==expected,'local support differs from R6b eligibility')
+                record = dict(time=t,frame=frame,category=category,n=c,total_n=denom,
+                              P=ratio(c,denom),MSD=ratio(v[f],c),weighted_MSD=ratio(v[f],denom),
+                              MSD_fraction=ratio(v[f],target),stars_R6b=int(p['stars']),
+                              origins_R6b=int(p['origins']))
+                for j,q in enumerate(Q):
+                    old = scattering[t,category,frame,q]['F'] if f<2 else None
+                    record['F_'+q] = (float(old) if old else None) if f<2 else ratio(v[3+j],c)
+                rows.append(record)
+        initial,flags = moments['detach',t,0]
+        subsequent,endpoint,reattach,episodes = map(int,flags)
+        cn = int(pop[t,'C']['observations'])
+        need(initial==int(pop[t,'C']['initially_detached']) and initial+subsequent==cn and
+             sum(moments['residence',t,k][0] for k in range(7))==cn,'C support differs')
+        for k,lo in enumerate((0,1,100,200,1000,10000,100000)):
+            c,v = moments['residence',t,k]
+            residence.append(dict(time=t,lower_tau=lo,n=c,fraction_C=ratio(c,cn),
+                                  lab_MSD=ratio(v[0],c),global_MSD=ratio(v[1],c),
+                                  initially_detached=ratio(initial,cn),
+                                  subsequently_detached=ratio(subsequent,cn),
+                                  attached_at_end=ratio(endpoint,cn),
+                                  reattachments_per_interval=ratio(reattach,cn),
+                                  episodes_per_interval=ratio(episodes,cn)))
+        for (kind,time,k),(c,v) in moments.items():
+            if kind=='degree' and time==t:
+                degree.append(dict(time=t,origin_neighbors=k,n=c,lab_MSD=ratio(v[0],c),
+                                   global_MSD=ratio(v[1],c),local_MSD=ratio(v[2],c),
+                                   **{'local_F_'+q:ratio(v[3+j],c) for j,q in enumerate(Q)}))
+    for name,data in zip(PRODUCTS,(rows,checks,residence,degree)):
+        save(attempt/name,data)
+    return dict(max_partition_error=max(abs(r['MSD']-r['reconstructed']) for r in checks
+                                        if r['MSD'] is not None))
+
+
+
+def main():
+    import argparse
+    import os
+    import shutil
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    for name in ('check','smoke','execute','status'):
+        mode.add_argument('--'+name,action='store_true')
+    parser.add_argument('--threads',type=int,default=4)
+    parser.add_argument('--smoke-output',action='store_true',help='show smoke status')
+    args = parser.parse_args()
+    need(args.threads>0 and (not args.smoke_output or args.status),'invalid mode')
+    root = SMOKE if args.smoke or args.smoke_output else OUT
+    need(root.resolve()==root,'redirected output directory')
+    driver = runpy.run_path(str(OLD/'R6B.txt'))
+    driver['execute'].__globals__.update(HERE=HERE,PRODUCTS=PRODUCTS,build=build,parse=parse)
+    if args.status:
+        driver['status'](root)
+        return
+    need(shutil.which('g++') and os.access(DYNAMICS,os.W_OK|os.X_OK),'g++ and writable output required')
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} histories, {len(TIMES)} lags, q={Q} | {root}',flush=True)
+    if (root/'run_manifest.json').exists():
+        need(read_json(root/'run_manifest.json')['configuration']==config,'incompatible run manifest')
+    if args.check:
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['g++','-fopenmp','-x','c++','-','-o',str(Path(work)/'probe')],
+                           input='int main(){return 0;}\n',text=True,check=True)
+        print('PASS preflight')
+    else:
+        driver['execute'](root,inputs,config,args.threads)
+
+
+if __name__=='__main__':
+    main()

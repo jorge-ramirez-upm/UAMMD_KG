@@ -1,0 +1,75 @@
+# Editable figure settings.
+Q = ('0.333','0.68','1.0')
+FRAMES = ('lab','com_subtracted','local')
+COLORS = ('#1768ac','#be5103','#64318e')
+DPI = 160
+FORMATS = ('pdf','png')
+
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def main():
+    directory = Path(__file__).resolve().parent
+    residence = KIND=='residence'
+    file = 'ensemble_detachment.csv' if residence else 'ensemble_curves.csv'
+    with (directory.parent/file).open() as stream:
+        data = [r for r in csv.DictReader(stream) if r['system'] in SYSTEMS]
+    scattering = KIND in ('F','local')
+    levels = Q if scattering else (('fraction_C','lab_MSD') if residence else ('MSD',))
+    columns = min(3,len(SYSTEMS))
+    groups = (len(SYSTEMS)+columns-1)//columns
+    fig,axes = plt.subplots(groups*len(levels),columns,squeeze=False,
+                            figsize=(4*columns,2.7*groups*len(levels)),layout='constrained')
+    for index,sid in enumerate(SYSTEMS):
+        group,column = divmod(index,columns)
+        for j,level in enumerate(levels):
+            ax = axes[group*len(levels)+j,column]
+            if KIND in ('F','A'):
+                series = [(f,f,'A','F_'+level if scattering else level) for f in FRAMES]
+            elif KIND=='local':
+                series = [(c,'local',c,'F_'+level) for c in 'ABC']
+            elif residence:
+                series = [(lo,None,None,level) for lo in ('0','1','100','200','1000','10000','100000')]
+            else:
+                series = [(f'{c} · {f}',f,c,KIND) for f in FRAMES for c in 'ABC']
+            for i,(label,frame,category,field) in enumerate(series):
+                rows = sorted([r for r in data if r['system']==sid and
+                               (r['lower_tau']==label if residence else
+                                r['frame']==frame and r['category']==category)],
+                               key=lambda r:int(r['time']))
+                t = [int(r['time']) for r in rows]
+                y = np.array([float(r[field+'_mean']) if r[field+'_mean'] else np.nan for r in rows])
+                if not scattering:
+                    y[y<=0] = np.nan
+                kwargs = dict(color=COLORS[i%3],ls=('-','--',':')[i//3],label=label)
+                if residence:
+                    kwargs.update(color=f'C{i}',ls='-')
+                ax.plot(t,y,**kwargs)
+                if rows and int(rows[0]['histories'])==3:
+                    sd = np.array([float(r[field+'_sd']) if r[field+'_sd'] else np.nan for r in rows])
+                    lower = y-sd
+                    if not scattering:
+                        lower[lower<=0] = np.nan
+                    ax.fill_between(t,lower,y+sd,color=kwargs['color'],alpha=.08)
+            ax.set(xscale='log',yscale='linear' if scattering else 'log',xlabel='Lag (τ)',
+                   ylabel=('Fs · q='+level if scattering else (level if residence else KIND)),
+                   title=sid.removeprefix('F04_N010_RP080_'))
+            if index==0 and j==0:
+                ax.legend(fontsize=6,ncol=2)
+    for index in range(len(SYSTEMS),groups*columns):
+        group,column = divmod(index,columns)
+        for j in range(len(levels)):
+            axes[group*len(levels)+j,column].set_visible(False)
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R6c'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+    plt.close(fig)
+
+
+if __name__=='__main__':
+    main()

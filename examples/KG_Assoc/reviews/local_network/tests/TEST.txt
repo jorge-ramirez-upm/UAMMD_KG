@@ -1,0 +1,79 @@
+"""R6c CPU checks and figure regeneration from sealed smoke CSVs."""
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parents[1]
+R = runpy.run_path(str(HERE/'R6C.txt'))
+
+with tempfile.TemporaryDirectory() as name:
+    work = Path(name)
+    if sys.argv[1:]==['--figures']:
+        source = R['SMOKE']/'results'
+        target = work/'figures'
+        target.mkdir()
+        for file in ('ensemble_curves.csv','ensemble_detachment.csv'):
+            shutil.copyfile(source/file,work/file)
+        scripts = sorted((source/'figures').glob('*.py'))
+        assert len(scripts)==8
+        for script in scripts:
+            local = target/script.name
+            shutil.copyfile(script,local)
+            subprocess.run([sys.executable,str(local)],cwd=target,check=True)
+            for ext in ('.pdf','.png'):
+                assert R['digest'](local.with_suffix(ext))==R['digest'](script.with_suffix(ext))
+        print('PASS 8 byte-identical PDF/PNG sets from derived CSVs')
+    else:
+        R['build'](work/'reader',work/'reducer')
+        generated = work/'reducer.cpp'
+        generated.write_text(generated.read_text().split('int main(')[0])
+        test = work/'test.cpp'
+        test.write_text(r'''
+#include "reducer.cpp"
+#include <cassert>
+
+int main() {
+  Network network(3);
+  network.update(0,1,true,true,0);
+  network.update(0,1,true,true,0);
+  Neighborhoods index;
+  index.snapshot(network,100);
+  assert(index.offsets[1]==1 && index.offsets[2]==1);
+  network.update(0,1,false,false,125);
+  assert(category(State{0,0,0,0,0,0,0,true},network.state[0])==0);
+  network.update(0,2,true,false,150);
+  network.update(0,1,false,false,175);
+  index.snapshot(network,200);
+  assert(index.neighbors[0]==1 && index.neighbors[1]==2);
+  assert(index.detached_tau[1]==100 && index.detached_tau[4]==200);
+  // Rigid group translation and an unrelated, moving new neighbor.
+  std::vector<Vec> positions{{0,0,0},{1,0,0},{0,1,0},{3,0,0},{4,0,0},{7,9,0}};
+  assert(square(local_displacement(positions,0,3,0,0,index))==0);
+  // Translation of the tagged star relative to its stationary original neighbor.
+  positions[4]={1,0,0};
+  assert(square(local_displacement(positions,0,3,0,0,index))==9);
+  // Group rotation changes the relative vector despite a stable set.
+  positions[3]={0,0,0};
+  positions[4]={0,1,0};
+  assert(square(local_displacement(positions,0,3,0,0,index))==2);
+  assert(category(network.state[1],network.state[1])==2);
+  assert(angular({4,0,0},1)<0);
+  const Vec displacement{2,3,4};
+  double direct=0;
+  for (int y : {-1,1}) for (int z : {-1,1})
+    direct+=std::cos(.68*(2+3*y+4*z)/std::sqrt(3.))/4;
+  assert(std::abs(direct-angular(displacement,.68))<1e-14);
+  network.update(0,2,false,false,225);
+  index.snapshot(network,300);
+  assert(index.detached_tau[6]==75);
+}
+''')
+        subprocess.run([*R['B']['CXX'],'-fopenmp','-I',str(HERE),'-I',
+                        str(HERE.parent/'bond_network_rheology'),str(test),'-o',str(work/'test')],
+                       check=True)
+        subprocess.run([str(work/'test')],check=True)
+        assert R['ratio'](0,0) is None and R['ratio'](0,10)==0
+        print('PASS fixed-neighbor geometry, eligibility, ordered counts, residence and signed quadrature')
