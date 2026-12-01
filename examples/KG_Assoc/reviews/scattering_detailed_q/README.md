@@ -12,14 +12,22 @@ parses saved COM data on the CPU. The repository uses text-suffixed Python
 source to preserve the campaign source inventory. Generated figure entry
 points use the `.py` suffix.
 
+Use titan's distribution Python and its matched packages. The tested
+stack is Python 3.10, NumPy 1.21.5, SciPy 1.8.0 and Matplotlib 3.5.1.
+The shell setup below clears Python path overrides and disables user-site
+packages. The figure subprocesses inherit that setup. A SciPy warning
+about NumPy 2.x followed by an `_ccallback_c` import failure indicates
+a mixed environment.
+
 ```bash
 cd /home/jramirez/UAMMD_KG
 git pull --ff-only origin KremerGrest
 script=examples/KG_Assoc/reviews/scattering_detailed_q/R5B.txt
-export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 export MPLCONFIGDIR="$(mktemp -d)"
-python3 "$script" --check --workers 4
-python3 -u "$script" --execute --workers 4
+/usr/bin/python3 "$script" --check --workers 4
+/usr/bin/python3 -u "$script" --execute --workers 4
 ```
 
 Run the final command manually in a persistent terminal. It processes
@@ -44,7 +52,7 @@ From another terminal:
 
 ```bash
 cd /home/jramirez/UAMMD_KG
-python3 examples/KG_Assoc/reviews/scattering_detailed_q/R5B.txt --status
+env -u PYTHONPATH -u PYTHONHOME PYTHONNOUSERSITE=1 /usr/bin/python3 examples/KG_Assoc/reviews/scattering_detailed_q/R5B.txt --status
 ```
 
 Status reads the manifest and completion markers. It does not recompute
@@ -70,8 +78,10 @@ cd /home/jramirez/UAMMD_KG/data/analysis/dynamics/com_self_scattering_detailed_q
 ls figures/
 head -n 8 relaxation_times.csv
 cd figures
-python3 scattering_vs_Ea_semilog.py
-python3 scattering_vs_Ea_loglog.py
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
+/usr/bin/python3 scattering_vs_Ea_semilog.py
+/usr/bin/python3 scattering_vs_Ea_loglog.py
 ```
 
 The standalone scripts read local derived CSVs and a colocated helper.
@@ -112,10 +122,11 @@ The program fits no relaxation model.
 ```bash
 cd /home/jramirez/UAMMD_KG
 d=examples/KG_Assoc/reviews/scattering_detailed_q
-export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 export MPLCONFIGDIR="$(mktemp -d)"
-timeout 600 python3 "$d/R5B.txt" --smoke
-timeout 600 python3 "$d/TEST.txt" --smoke-data
+timeout 600 /usr/bin/python3 "$d/R5B.txt" --smoke
+timeout 600 /usr/bin/python3 "$d/TEST.txt" --smoke-data
 ```
 
 The smoke is isolated in `com_self_scattering_detailed_q_v1_smoke`.
