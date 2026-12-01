@@ -1,0 +1,113 @@
+"""R6e CPU episode, Brownian displacement and regeneration checks."""
+import csv
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parents[1]
+R = runpy.run_path(str(HERE/'R6E.txt'))
+P = runpy.run_path(str(HERE/'RESULTS.txt'))
+
+
+def fixture(work):
+    reader,reducer = work/'reader',work/'reducer'
+    R['build'](reader,reducer)
+    bank = {(1,5),(2,6),(9,10)}
+    events = [(250,'C',3,11),(300,'B',1,5),(310,'B',2,6),(500,'B',3,11),
+              (510,'C',1,5),(620,'B',1,5)]
+    stars = {i:(i-1)//4+1 for i in range(1,17)}
+
+    def pair(a,b):
+        return f'{a} {b} {stars[a]} {stars[b]}\n'
+
+    (work/'map').write_text('0 80000 16 4 16 3\n'+
+                            ''.join(f'{a} {s}\n' for a,s in stars.items())+
+                            ''.join(f'{a} {b}\n' for a,b in sorted(bank)))
+    (work/'events').write_text(''.join(f'{t*100} {t} {kind} '+pair(a,b)
+                                       for t,kind,a,b in events))
+    state = set(bank)
+    topology = []
+    previous = 0
+    for t in range(100,801,100):
+        for tick,kind,a,b in events:
+            if previous<tick<=t:
+                (state.add if kind=='C' else state.remove)((a,b))
+        topology.append(f'FRAME {t*100} {t} {len(state)}\n'+
+                        ''.join(pair(a,b) for a,b in sorted(state)))
+        previous = t
+    (work/'top').write_text(''.join(topology))
+    (work/'final').write_text(''.join(pair(a,b) for a,b in sorted(state)))
+    scale = np.array([1.,1.,1.,8.])[None,:,None]
+    xyz = np.cumsum(np.random.default_rng(945).normal(size=(8,4,3))*scale,axis=0)
+    xyz.tofile(work/'com')
+    axes = R['B']['R5B']['QSCAN']['ORIENTATIONS']
+    with (work/'params').open('w') as stream:
+        for axis in axes:
+            print(*axis,.25,file=stream)
+        print(*R['B']['Q'],file=stream)
+        print(1,2,7,file=stream)
+    args = [reducer,*[work/k for k in ('map','events','top','final','com','params')]]
+    output = subprocess.check_output(args,text=True)
+    records = list(csv.reader(output.splitlines()))
+    observed = {(int(t),int(k)):list(map(float,values))
+                for kind,t,k,*values in records if kind=='moment'}
+    expected = [
+        [(0,500,1,0),(500,510,0,0),(510,620,1,0),(620,800,0,1)],
+        [(0,310,1,0),(310,510,0,0),(510,620,1,0),(620,800,0,1)],
+        [(0,250,0,0),(250,500,1,0),(500,800,0,1)],
+        [(0,800,0,1)],
+    ]
+    ledger = np.fromfile(work/'params.episodes',dtype=np.int32).reshape(-1,5)
+    assert sorted(map(tuple,ledger))==sorted((i,*e) for i,spells in enumerate(expected) for e in spells)
+    for lag in (1,2,7):
+        for group in (0,1):
+            pairs,episodes,stars_seen = [],0,set()
+            for i,spells in enumerate(expected):
+                for start,end,attached,right in spells:
+                    if group==attached:
+                        continue
+                    good = [j for j,t in enumerate(range(100,801,100))
+                            if start<t and t+100*lag<=end and
+                            (right or t+100*lag<end)]
+                    if good:
+                        episodes += 1
+                        stars_seen.add(i)
+                    pairs.extend((j,i) for j in good)
+            dx = xyz[lag:]-xyz[:-lag]
+            global_dx = dx-dx.mean(axis=1,keepdims=True)
+            desired = [sum(np.dot(v[j,i],v[j,i]) for j,i in pairs) for v in (dx,global_dx)]
+            np.testing.assert_allclose(observed[lag*100,group],
+                                       [len(pairs),episodes,len(stars_seen),*desired],atol=1e-12)
+    assert observed[100,1][3]/observed[100,1][0]>observed[100,0][3]/observed[100,0][0]
+    assert observed[100,3][0]>0
+    assert observed[700,0]==[0]*5
+    assert R['ratio'](0,0) is None
+    assert P['stats']('ratio',[1.,2.,3.])['ratio_sd']==1
+    assert P['stats']('ratio',[1.,2.])['ratio_lo95'] is None
+    print('PASS ordered/censored episodes, exact frame boundaries, Brownian MSD, global frame and rare support')
+
+
+def figures(work):
+    source = R['SMOKE']/'results'
+    target = work/'figures'
+    target.mkdir()
+    for file in ('ensemble_curves.csv','history_curves.csv','episode_coverage.csv'):
+        shutil.copyfile(source/file,work/file)
+    scripts = sorted((source/'figures').glob('*.py'))
+    assert len(scripts)==7
+    for script in scripts:
+        local = target/script.name
+        shutil.copyfile(script,local)
+        subprocess.run([sys.executable,str(local)],cwd=target,check=True)
+        for ext in ('.pdf','.png'):
+            assert R['digest'](local.with_suffix(ext))==R['digest'](script.with_suffix(ext))
+    print('PASS seven byte-identical figure sets from CSVs')
+
+
+with tempfile.TemporaryDirectory() as name:
+    (figures if sys.argv[1:]==['--figures'] else fixture)(Path(name))

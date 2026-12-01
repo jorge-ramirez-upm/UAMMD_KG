@@ -1,0 +1,118 @@
+// Fixed-duration COM pairs inside the ordered intermolecular attachment episodes.
+struct Episode {
+  std::int32_t star,start,end,attached,right_censored;
+};
+static_assert(sizeof(Episode)==5*sizeof(std::int32_t));
+
+class Episodes {
+  std::ofstream output;
+ public:
+  void open(const std::string& path) {
+    output.open(path,std::ios::binary);
+    check(output.good(),"could not open episode index");
+  }
+  void add(int star,int start,int end,bool attached,bool right) {
+    Episode episode{star,start,end,attached,right};
+    output.write(reinterpret_cast<const char*>(&episode),sizeof(episode));
+    check(output.good(),"could not write episode");
+  }
+  void finish(const Network& network,int end) {
+    for (int i=0; i<network.stars; ++i) {
+      const auto& s=network.state[i];
+      add(i,s.last_transition,end,s.attached,true);
+    }
+    output.close();
+    check(output.good(),"could not close episode index");
+  }
+};
+
+Episodes episodes;
+void write_episode(int star,int start,int end,bool attached) {
+  episodes.add(star,start,end,attached,false);
+}
+
+std::array<int,2> frames_inside(const Episode& e) {
+  return {e.start/100+1,e.right_censored ? e.end/100 : (e.end-1)/100};
+}
+
+struct Moment {
+  long long pairs=0,episodes=0,stars=0;
+  double lab=0,global=0;
+  void add(double a,double b) {
+    ++pairs;
+    lab+=a;
+    global+=b;
+  }
+};
+
+struct Coverage {
+  long long n=0,spatial=0,tau=0;
+};
+
+void measure_episodes(const std::string& path,const std::vector<State>& states,
+                      const std::vector<Vec>& xyz,const std::vector<Vec>& means,
+                      int stars,int frames,const std::vector<int>& lags) {
+  // attached, detached, A and B, using a distinct-star bit per group and lag.
+  std::vector<std::array<Moment,4>> values(lags.size());
+  std::vector<std::vector<unsigned char>> seen(lags.size(),std::vector<unsigned char>(stars));
+  std::vector<int> thresholds{1};
+  for (int lag : lags) thresholds.push_back(lag*100);
+  std::map<std::array<int,3>,Coverage> coverage;
+  std::ifstream stream(path,std::ios::binary);
+  check(stream.good(),"missing episode index");
+  long long transitions=0, attached_time=0, detached_time=0;
+  Episode e;
+  while (stream.read(reinterpret_cast<char*>(&e),sizeof(e))) {
+    const auto [first,last]=frames_inside(e);
+    const int duration=e.end-e.start;
+    check(e.star>=0 && e.star<stars && duration>=0 && last<=frames,"invalid episode");
+    const int censor=(e.start==0)+2*e.right_censored;
+    const int bin=std::upper_bound(thresholds.begin(),thresholds.end(),duration)-thresholds.begin();
+    auto& count=coverage[{e.attached,censor,bin}];
+    ++count.n;
+    count.spatial+=last>first;
+    count.tau+=duration;
+    transitions+=!e.attached && e.start>0;
+    (e.attached ? attached_time : detached_time)+=duration;
+    const int group=e.attached ? 0 : 1;
+    for (std::size_t k=0; k<lags.size(); ++k) {
+      const int lag=lags[k];
+      if (first+lag>last) break;
+      unsigned mask=1u<<group;
+      auto& buckets=values[k];
+      for (int t=first-1; t+lag<last; ++t) {
+        const auto a=std::size_t(t)*stars+e.star,b=a+std::size_t(lag)*stars;
+        double lab=0,global=0;
+        for (int d=0; d<3; ++d) {
+          const double dx=xyz[b][d]-xyz[a][d];
+          const double relative=dx-(means[t+lag][d]-means[t][d]);
+          lab+=dx*dx;
+          global+=relative*relative;
+        }
+        buckets[group].add(lab,global);
+        if (e.attached) {
+          const int secondary=states[a].edits==states[b].edits ? 2 : 3;
+          buckets[secondary].add(lab,global);
+          mask|=1u<<secondary;
+        }
+      }
+      seen[k][e.star]|=mask;
+      for (int g=0; g<4; ++g) buckets[g].episodes+=(mask>>g)&1;
+    }
+  }
+  check(stream.eof() && stream.gcount()==0,"truncated episode index");
+  std::cout << "residence," << transitions << ',' << attached_time << ',' << detached_time << '\n';
+  std::cout << std::setprecision(17);
+  for (std::size_t k=0; k<lags.size(); ++k) {
+    for (int g=0; g<4; ++g) {
+      auto& m=values[k][g];
+      for (auto mask : seen[k]) m.stars+=(mask>>g)&1;
+      std::cout << "moment," << lags[k]*100 << ',' << g << ',' << m.pairs << ','
+                << m.episodes << ',' << m.stars << ',' << m.lab << ',' << m.global << '\n';
+    }
+  }
+  for (const auto& [key,c] : coverage) {
+    std::cout << "coverage," << key[0] << ',' << key[1] << ',' << key[2] << ','
+              << c.n << ',' << c.spatial << ',' << c.tau << '\n';
+  }
+}

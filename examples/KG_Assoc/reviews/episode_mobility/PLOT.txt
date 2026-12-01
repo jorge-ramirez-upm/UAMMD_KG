@@ -1,0 +1,89 @@
+DPI = 150
+FORMATS = ('pdf','png')
+COLORS = ('#16659b','#b14a16','#674299','#008066')
+MIN_STARS = 10
+
+import csv
+from collections import defaultdict
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(path):
+    with path.open() as stream:
+        return [r for r in csv.DictReader(stream) if r['system'] in SYSTEMS]
+
+
+def positive(rows,field):
+    y = np.array([float(r[field]) if r[field] else np.nan for r in rows])
+    return np.where(y>0,y,np.nan)
+
+
+def main():
+    directory = Path(__file__).resolve().parent
+    coverage = KIND=='coverage'
+    if coverage:
+        episodes = read(directory.parent/'episode_coverage.csv')
+    else:
+        mean = read(directory.parent/'ensemble_curves.csv')
+        histories = read(directory.parent/'history_curves.csv')
+    cols = min(3,len(SYSTEMS))
+    nrows = (len(SYSTEMS)+cols-1)//cols
+    fig,axes = plt.subplots(nrows,cols,squeeze=False,layout='constrained',
+                            figsize=(4.2*cols,3.0*nrows))
+    for sid,ax in zip(SYSTEMS,axes.flat):
+        if coverage:
+            bins = defaultdict(lambda:[0,0])
+            for r in episodes:
+                if r['system']==sid and r['state']=='detached':
+                    totals = bins[int(r['lower_tau'])]
+                    totals[0]+=int(r['episodes'])
+                    totals[1]+=int(r['resolved_100'])
+            x = sorted(bins)
+            ax.plot([max(0.5,t) for t in x],[bins[t][0] for t in x],'o-',label='All episodes')
+            ax.plot([max(0.5,t) for t in x],[bins[t][1] or np.nan for t in x],'s--',
+                    label='Two COM points ≥100 τ apart')
+            ax.set(xlabel='Observed duration bin lower edge (τ)',ylabel='Episode count')
+        else:
+            series = {
+                'msd':(('attached_MSD','lab'),('detached_MSD','lab')),
+                'ratio':(('MSD_ratio','lab'),('MSD_ratio','com_subtracted')),
+                'frame':tuple((state+'_mobility',f) for f in ('lab','com_subtracted')
+                              for state in ('attached','detached')),
+                'exchange':tuple((g+'_MSD','com_subtracted') for g in ('A','B','detached')),
+            }[KIND]
+            for i,(field,frame) in enumerate(series):
+                rows = sorted([r for r in mean if r['system']==sid and r['frame']==frame],
+                              key=lambda r:int(r['time']))
+                t = [int(r['time']) for r in rows]
+                y = positive(rows,field+'_mean')
+                support_field = 'detached_stars_mean' if field=='MSD_ratio' else field.split('_')[0]+'_stars_mean'
+                solid = np.array([int(r[field+'_n'])==int(r['histories']) and
+                                  float(r[support_field])>=MIN_STARS for r in rows])
+                for replica in sorted({r['replica'] for r in histories}):
+                    h = sorted([r for r in histories if r['system']==sid and r['frame']==frame
+                                and r['replica']==replica],key=lambda r:int(r['time']))
+                    ax.plot([int(r['time']) for r in h],positive(h,field),':',color=COLORS[i],alpha=.35)
+                label = frame if field=='MSD_ratio' else field.split('_')[0]+' · '+frame
+                ax.plot(t,y,color=COLORS[i],alpha=.30)
+                ax.plot(t,np.where(solid,y,np.nan),color=COLORS[i],label=label)
+                lo,hi = (positive(rows,field+'_'+bound) for bound in ('lo95','hi95'))
+                ax.fill_between(t,np.where(solid,lo,np.nan),hi,color=COLORS[i],alpha=.10)
+            ax.set(xlabel='Lag (τ)',ylabel={'msd':'MSD (σ²)','ratio':'Detached / attached MSD',
+                                           'frame':'MSD/(6 lag) (σ²/τ)','exchange':'MSD (σ²)'}[KIND])
+            if KIND=='ratio':
+                ax.axhline(1,color='.5',lw=.8)
+        ax.set(xscale='log',yscale='log',title=sid.removeprefix('F04_N010_RP080_'))
+    for ax in list(axes.flat)[len(SYSTEMS):]:
+        ax.set_visible(False)
+    axes[0,0].legend(fontsize=6)
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R6e'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()

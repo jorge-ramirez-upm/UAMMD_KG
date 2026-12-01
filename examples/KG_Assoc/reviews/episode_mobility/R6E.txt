@@ -1,0 +1,170 @@
+"""R6e state-interior, duration-matched molecular mobility."""
+import argparse
+import csv
+import gzip
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+from types import FunctionType, SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+OLD = HERE.parent/'local_network'
+C = runpy.run_path(str(OLD/'R6C.txt'))
+B = C['B']
+need, digest, save, read_json = (C[k] for k in ('need','digest','save','read_json'))
+ratio = C['ratio']
+OUT = C['DYNAMICS']/'attached_detached_mobility_v1'
+SMOKE = C['DYNAMICS']/'attached_detached_mobility_v1_smoke'
+TIMES = (100,200,500,1000,2000,5000,10000,20000,50000,100000)
+FRAMES = ('lab','com_subtracted')
+GROUPS = ('attached','detached','A','B')
+PRODUCTS = ('curves.csv','coverage.csv','episodes.bin.gz')
+
+
+def build(reader,reducer):
+    # Instrument the R6c scratch replay at state transitions and reuse its COM reader.
+    def compile_source(args, **kwargs):
+        generated = reducer.with_suffix('.cpp')
+        if str(generated) in args:
+            source = generated.read_text()
+            hooks = {
+                '#include "LOCAL.txt"': '#include "EPISODES.txt"',
+                '    if (!seed && was_attached!=s.attached) {':
+                    '    if (!seed && was_attached!=s.attached) {\n'
+                    '      write_episode(a,s.last_transition,tick,was_attached);',
+                'struct Network {': 'void write_episode(int,int,int,bool);\n\nstruct Network {',
+                '    index_at_origin.snapshot(network,(at-start)/100);\n': '',
+                '  return states;': '  episodes.finish(network,(end-start)/100);\n  return states;',
+                '  const auto states=replay(argv,stars,frames);':
+                    '  const std::string episode_path=std::string(argv[6])+".episodes";\n'
+                    '  episodes.open(episode_path);\n  const auto states=replay(argv,stars,frames);',
+                '  measure_local(states,positions,mean,stars,frames,lags,qs);':
+                    '  measure_episodes(episode_path,states,positions,mean,stars,frames,lags);',
+            }
+            for anchor,replacement in hooks.items():
+                need(source.count(anchor)==1,f'R6c reducer hook differs: {anchor}')
+                source = source.replace(anchor,replacement)
+            generated.write_text(source)
+            args = [*args,'-I',str(HERE)]
+        return subprocess.run(args,**kwargs)
+    original = C['build']
+    instrument = FunctionType(original.__code__,
+                              dict(original.__globals__,subprocess=SimpleNamespace(run=compile_source)))
+    instrument(reader,reducer)
+
+
+def preflight(smoke):
+    inputs,config = B['preflight'](smoke)
+    upstream = B['R6']
+    root = upstream['OUT']
+    seal = read_json(root/'results/complete.json')['histories']
+    recorded = {j['history_sha256']:j for j in
+                read_json(root/'run_manifest.json')['configuration']['inputs']}
+    selected = []
+    for row,job in inputs:
+        r6_job = recorded[job['history_sha256']]
+        match = upstream['completed'](upstream['history_dir'](root,r6_job),r6_job,verify=False)
+        need(match and digest(match[0]/'metrics.json')==seal[job['history_sha256']]['metrics.json'],
+             'R6 metrics differ from seal')
+        metrics = read_json(match[0]/'metrics.json')
+        selected.append((row,dict(job,r6_residence={k:metrics[k] for k in
+                             ('detachment','attached_time','initially_detached','censored',
+                              'reattach')})))
+    config.update(inputs=[j for _,j in selected],times=list(TIMES),
+                  strictly_after_transition=True,terminal_censored_endpoint_included=True)
+    config['sources'].update({str(p.relative_to(B['R6']['REPO'])):digest(p) for p in
+                              [*sorted(HERE.glob('*.txt')),OLD/'R6C.txt']})
+    return selected,config
+
+
+def parse(raw,job,attempt):
+    moments,coverage = {},[]
+    bounds = (0,1,*TIMES)
+    censor_names = ('complete','left','right','both')
+    with raw.open() as stream:
+        events,*records = csv.reader(stream)
+    need(events[0]=='events' and dict(zip(B['EVENTS'],map(int,events[1:])))==job['expected'],
+         'ordered replay disagrees with R6')
+    transitions,attached,detached = map(int,records.pop(0)[1:])
+    reference = job['r6_residence']
+    need(transitions==reference['detachment'] and attached==reference['attached_time'] and
+         attached+detached==job['stars']*B['COM_FRAMES']*100,'episode exposure differs from R6')
+    for kind,*fields in records:
+        if kind=='moment':
+            t,g,n,e,s = map(int,fields[:5])
+            square = tuple(map(float,fields[5:]))
+            need(0<=s<=min(e,job['stars']) and e<=n and
+                 all(math.isfinite(x) and x>=0 for x in square),'invalid pair coverage')
+            moments[t,GROUPS[g]] = (n,e,s,square)
+        else:
+            need(kind=='coverage','unknown record')
+            state,censor,k,n,resolved,tau = map(int,fields)
+            need(0<=resolved<=n and tau>=0,'invalid episode coverage')
+            coverage.append(dict(state='attached' if state else 'detached',
+                                 censor=censor_names[censor],lower_tau=bounds[k],
+                                 episodes=n,resolved_100=resolved,total_tau=tau))
+    detached_rows = [r for r in coverage if r['state']=='detached']
+    need(sum(r['episodes'] for r in detached_rows if r['censor'] in ('left','both'))==
+         reference['initially_detached'] and
+         sum(r['episodes'] for r in detached_rows if r['censor']=='right')==reference['censored'] and
+         sum(r['episodes'] for r in detached_rows if r['censor']=='complete')==reference['reattach'],
+         'detached censoring differs from R6')
+    rows = []
+    for t in TIMES:
+        a,d,retaining,walking = (moments[t,k] for k in GROUPS)
+        need(a[0]==retaining[0]+walking[0],'attached support partition differs')
+        for f,frame in enumerate(FRAMES):
+            need(math.isclose(a[3][f],retaining[3][f]+walking[3][f],
+                              rel_tol=1e-10,abs_tol=1e-10),'attached MSD partition differs')
+            means = [ratio(m[3][f],m[0]) for m in (a,d,retaining,walking)]
+            comparable = means[0] is not None and means[1] is not None
+            rows.append(dict(time=t,frame=frame,MSD_ratio=ratio(means[1],means[0]) if comparable else None,
+                             **{f'{k}_{metric}':value for k,m,mean in
+                                zip(GROUPS,(a,d,retaining,walking),means) for metric,value in
+                                zip(('pairs','episodes','stars','MSD','mobility'),
+                                    (*m[:3],mean,mean/(6*t) if mean is not None else None))}))
+    save(attempt/'curves.csv',rows)
+    save(attempt/'coverage.csv',coverage)
+    index = raw.with_name('params.episodes')
+    need(index.stat().st_size==20*sum(r['episodes'] for r in coverage),'episode index size differs')
+    with index.open('rb') as src,(attempt/'episodes.bin.gz').open('xb') as out:
+        with gzip.GzipFile(filename='',fileobj=out,mode='wb',mtime=0,compresslevel=1) as packed:
+            shutil.copyfileobj(src,packed,1024*1024)
+    return dict(attached_tau=attached,detached_tau=detached)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode in ('check','smoke','execute','status'):
+        modes.add_argument('--'+mode,action='store_true')
+    parser.add_argument('--smoke-output',action='store_true')
+    args = parser.parse_args()
+    need(not args.smoke_output or args.status,'invalid mode')
+    root = SMOKE if args.smoke or args.smoke_output else OUT
+    need(root.resolve()==root,'redirected output directory')
+    driver = runpy.run_path(str(HERE.parent/'connectivity_scattering/R6B.txt'))
+    driver['execute'].__globals__.update(HERE=HERE,PRODUCTS=PRODUCTS,build=build,parse=parse,TIMES=TIMES)
+    if args.status:
+        driver['status'](root)
+        return
+    need(shutil.which('g++') and os.access(root.parent,os.W_OK|os.X_OK),'g++ and writable output required')
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} histories | {len(TIMES)} observed lags | {root}',flush=True)
+    if (root/'run_manifest.json').exists():
+        need(read_json(root/'run_manifest.json')['configuration']==config,'incompatible manifest')
+    if args.check:
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['g++','-fopenmp','-x','c++','-','-o',str(Path(work)/'probe')],
+                           input='int main(){return 0;}\n',text=True,check=True)
+        print('PASS preflight')
+    else:
+        driver['execute'](root,inputs,config,1)
+
+
+if __name__=='__main__':
+    main()

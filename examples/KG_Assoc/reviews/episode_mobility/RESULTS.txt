@@ -1,0 +1,113 @@
+"""R6e independent-history summaries and sealed figure publication."""
+import os
+from collections import defaultdict
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R6E.txt'))
+C = runpy.run_path(str(HERE.parent/'local_network/RESULTS.txt'))
+stats = C['S']['stats']
+table = R['C']['table']
+CENTRAL = 'F04_N010_RP080_'
+FOCUS = tuple(CENTRAL+s for s in ('EE08_EA08','EE08_EA10','EE12_EA04'))
+
+
+def summarize(rows, keys):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[tuple(row[k] for k in keys)].append(row)
+    result = []
+    for key, group in sorted(groups.items()):
+        r = dict(zip(keys,key),histories=len(group))
+        for field in group[0]:
+            if field not in (*keys,'replica'):
+                r.update(stats(field,[float(x[field]) for x in group if x[field]!='']))
+        result.append(r)
+    return result
+
+
+def report(path,rows,coverage,mode):
+    lines = ['# R6e duration-matched attachment-state mobility','',
+             f"Analyzed {len({(r['system'],r['replica']) for r in rows})} histories in {mode} mode.",
+             'Each reported displacement lies inside one state episode. The lab and global '
+             'COM-subtracted frames use the same pairs. MSD divided by six times the lag '
+             'is an effective mobility at that lag.', '',
+             '## Priority systems by history','',
+             'The table shows four matched lags. The full CSV extends from 100 to 100,000 τ. '
+             'A blank ratio marks an unsupported comparison or a zero attached denominator.',
+             '', '| System | Replica | Lag (τ) | Lab ratio | COM-subtracted ratio | Detached stars | Detached episodes | Detached pairs |',
+             '|---|---|---:|---:|---:|---:|---:|---:|']
+    lab = {(r['system'],r['replica'],r['time']):r for r in rows if r['frame']=='lab'}
+    fmt = lambda x: f'{float(x):.3g}' if x else '—'
+    for r in rows:
+        if r['frame']!='com_subtracted' or r['system'] not in FOCUS or r['time'] not in ('100','1000','10000','100000'):
+            continue
+        a = lab[r['system'],r['replica'],r['time']]
+        lines.append('| '+' | '.join((r['system'].removeprefix(CENTRAL),r['replica'],r['time'],
+                                      fmt(a['MSD_ratio']),fmt(r['MSD_ratio']),r['detached_stars'],
+                                      r['detached_episodes'],r['detached_pairs']))+' |')
+    detached = [r for r in coverage if r['state']=='detached']
+    n = sum(int(r['episodes']) for r in detached)
+    supported = sum(int(r['resolved_100']) for r in detached)
+    lines += ['', '## Coverage and interpretation','',
+              f'{supported:,} of {n:,} detached episodes contained two saved COM points at least 100 τ apart.',
+              'The episode table separates observed boundaries from production-edge censoring.',
+              'Long lags select long-lived episodes. Check distinct stars, episodes and history '
+              'agreement before interpreting a large ratio. Overlapping origins and multiple pairs '
+              'from one episode do not increase the number of independent histories. '
+              'The mobility here concerns motion inside one episode. R6d instead measures '
+              'displacements across intervals that experience detachment and may include attached motion.']
+    if mode=='smoke':
+        lines += ['', 'Single-history smoke. Ensemble conclusions await manual execution.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root,valid,config):
+    target = root/'results'
+    identities = {r['history']['history_sha256']:r['outputs'] for _,r in valid}
+    if target.exists():
+        seal = R['read_json'](target/'complete.json')
+        R['need'](target.resolve()==target and seal['histories']==identities and
+                  all(R['digest'](target/n)==v for n,v in seal['files'].items()),'results seal differs')
+        return
+    with tempfile.TemporaryDirectory(dir=root,prefix='.publish-') as name:
+        pending = Path(name)/'results'
+        pending.mkdir()
+        rows,coverage = [],[]
+        for attempt,receipt in valid:
+            job = receipt['history']
+            info = dict(system=job['system_id'],replica=job['replica'])
+            rows.extend(dict(info,**r) for r in table(attempt/'curves.csv'))
+            coverage.extend(dict(info,**r) for r in table(attempt/'coverage.csv'))
+        R['save'](pending/'history_curves.csv',rows)
+        R['save'](pending/'episode_coverage.csv',coverage)
+        R['save'](pending/'ensemble_curves.csv',summarize(rows,('system','frame','time')))
+        report(pending/'report.md',rows,coverage,config['mode'])
+        figures = pending/'figures'
+        figures.mkdir()
+        systems = sorted({r['system'] for r in rows})
+        focus = [s for s in FOCUS if s in systems]
+        ea = [s for s in systems if s.startswith(CENTRAL+'EE08_')]
+        ee = [s for s in systems if s.startswith(CENTRAL) and s.endswith('_EA04')]
+        plots = (
+            ('state_msd','msd',focus), ('msd_ratio','ratio',focus),
+            ('frame_mobility','frame',focus), ('central_Ea','ratio',ea),
+            ('central_Ee','ratio',ee), ('detached_coverage','coverage',systems),
+            ('neighbor_exchange','exchange',focus), ('all_systems','ratio',systems),
+        )
+        template = (HERE/'PLOT.txt').read_text()
+        for title,kind,selected in plots:
+            if not selected:
+                continue
+            plot = figures/(title+'.py')
+            plot.write_text('"""Regenerate this figure from the parent-directory R6e CSVs."""\n'
+                            f'KIND={kind!r}\nSYSTEMS={selected!r}\n'+template)
+            subprocess.run([sys.executable,str(plot)],cwd=figures,check=True)
+        files = {str(p.relative_to(pending)):R['digest'](p)
+                 for p in pending.rglob('*') if p.is_file()}
+        R['B']['atomic_json'](pending/'complete.json',dict(histories=identities,files=files))
+        os.rename(pending,target)
