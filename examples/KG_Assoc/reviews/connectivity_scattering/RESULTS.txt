@@ -1,0 +1,188 @@
+"""History-level statistics, shoulder diagnostics and publication of R6b outputs."""
+from collections import defaultdict
+import os
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R6B.txt'))
+need, digest, table, save, atomic_json, read_json = (
+    R[k] for k in ('need','digest','table','save','atomic_json','read_json'))
+Q, FRAMES, TIMES, CATEGORIES, FLAGS = (R[k] for k in ('Q','FRAMES','TIMES','CATEGORIES','FLAGS'))
+CENTRAL = 'F04_N010_RP080_'
+SLOW = (CENTRAL+'EE08_EA10',CENTRAL+'EE12_EA04')
+T95_DF2 = 4.302652729911275
+WINDOWS = ((1000,10000),(10000,100000),(1000,100000))
+
+
+def stats(prefix, values):
+    n = len(values)
+    mean = statistics.mean(values) if n else None
+    sd = statistics.stdev(values) if n>=2 else None
+    half = T95_DF2*sd/(3**.5) if n==3 else None
+    return {f'{prefix}_n':n, f'{prefix}_mean':mean, f'{prefix}_sd':sd,
+            f'{prefix}_lo95':mean-half if half is not None else None,
+            f'{prefix}_hi95':mean+half if half is not None else None}
+
+
+def aggregate(valid):
+    groups, totals = defaultdict(list), defaultdict(list)
+    for path, receipt in valid:
+        job = receipt['history']
+        sid,rep = job['system_id'],job['replica']
+        support = {(r['time'],r['category']):r for r in table(path/'populations.csv')}
+        for r in table(path/'curves.csv'):
+            row = dict(r,**{k:v for k,v in support[r['time'],r['category']].items()
+                            if k not in ('time','category')},replica=rep)
+            groups[sid,r['frame'],r['q'],int(r['time']),r['category']].append(row)
+        for r in table(path/'reconstruction.csv'):
+            totals[sid,r['frame'],r['q'],int(r['time'])].append(r)
+    curves, checks = [], []
+    for (system,frame,q,time,category), rows in sorted(groups.items()):
+        estimate = lambda field: [float(r[field]) for r in rows if r[field]!='']
+        measure = {k:v for field in ('P','C','F') for k,v in stats(field,estimate(field)).items()}
+        p,c = measure['P_mean'],measure['C_mean']
+        counts = {field:sum(int(r[field]) for r in rows) for field in ('observations','stars','origins')}
+        if category=='C':
+            counts.update({flag:sum(int(r[flag]) for r in rows) for flag in FLAGS})
+        else:
+            counts.update(dict.fromkeys(FLAGS))
+        curves.append(dict(system=system,frame=frame,q=q,time=time,category=category,
+                           histories=len(rows),F_population_pooled=c/p if p else None,
+                           **measure,**counts))
+    by_key = {(r['system'],r['frame'],r['q'],r['time'],r['category']):r for r in curves}
+    for key, rows in sorted(totals.items()):
+        system,frame,q,time = key
+        measure = {k:v for field in ('Fs','R5b') for k,v in
+                   stats(field,[float(r[field]) for r in rows]).items()}
+        cats = [by_key[key+(label,)] for label in CATEGORIES]
+        reconstructed = sum(r['C_mean'] for r in cats)
+        need(abs(sum(r['P_mean'] for r in cats)-1)<=R['PARTITION_TOL'] and
+             abs(reconstructed-measure['Fs_mean'])<=R['PARTITION_TOL'],
+             'ensemble partition differs')
+        checks.append(dict(system=system,frame=frame,q=q,time=time,reconstructed=reconstructed,
+                           **measure))
+    return curves, checks
+
+
+def shoulder(curves):
+    lookup = {(r['system'],r['frame'],r['q'],r['time'],r['category']):r for r in curves}
+    systems = sorted({r['system'] for r in curves if r['system'].startswith(CENTRAL)})
+    result = []
+    for system in systems:
+        for frame in FRAMES:
+            for q in Q:
+                for lower,upper in WINDOWS:
+                    first,last = (min(TIMES,key=lambda t:abs(t-end)) for end in (lower,upper))
+                    for category in CATEGORIES:
+                        a,b = (lookup[system,frame,q,t,category] for t in (first,last))
+                        p1,p2 = a['P_mean'],b['P_mean']
+                        f1,f2 = a['F_population_pooled'],b['F_population_pooled']
+                        change = b['C_mean']-a['C_mean']
+                        population = conditional = None
+                        if f1 is not None and f2 is not None:
+                            population = (p2-p1)*(f1+f2)/2
+                            conditional = (f2-f1)*(p1+p2)/2
+                            need(abs(population+conditional-change)<=R['PARTITION_TOL'],
+                                 'shoulder endpoint algebra differs')
+                        result.append(dict(system=system,frame=frame,q=q,from_tau=first,to_tau=last,
+                                           category=category,P_from=p1,P_to=p2,F_from=f1,F_to=f2,
+                                           C_from=a['C_mean'],C_to=b['C_mean'],delta_C=change,
+                                           population_term=population,conditional_term=conditional,
+                                           F_histories_from=a['F_n'],F_histories_to=b['F_n']))
+    return result
+
+
+def report(path,valid,curves,diagnostics,config):
+    highest = max(receipt['max_R5b_error'] for _,receipt in valid)
+    partition = max(receipt['max_partition_error'] for _,receipt in valid)
+    lines = ['# R6b connectivity-conditioned self scattering','',
+             f"Analyzed **{len(valid)} independent histories** in {config['mode']} mode at "
+             f"{len(TIMES)} observed lags from {TIMES[0]:,} to {TIMES[-1]:,} τ and "
+             f"q = {', '.join(Q)} σ⁻¹ in each frame.",
+             f"The maximum decomposition residual was {partition:.3g}. The maximum difference "
+             f"from the sealed R5b curves was {highest:.3g}.",'',
+             'A retains its intermolecular neighborhood, B undergoes distinct-neighbor changes '
+             'while continuously attached, and C contains any detachment, with precedence. Each '
+             'history contributes equally to mean population, weighted contribution and total '
+             'correlation. Pooled conditional values for the same ensemble equal mean(C)/mean(P). '
+             'The arithmetic conditional mean and its history-level uncertainty are tabulated '
+             'separately. Empty conditional values indicate zero observations. Reported star and '
+             'origin counts describe coverage. Histories provide the independent uncertainty units.','',
+             '## Shoulder-window observations','',
+             'The tables use measured lag endpoints nearest 1,000, 10,000 and 100,000 τ. '
+             'The symmetric endpoint split in `shoulder_windows.csv` separates population '
+             'redistribution from changes in pooled conditional means algebraically. It leaves '
+             'either term undefined if a category is absent at an endpoint. This decomposition '
+             'describes the measured curve and population selection prevents causal attribution.','',
+             '| System | q (σ⁻¹) | Lag (τ) | Class | P start → end | F start → end | ΔC | ΔC population | ΔC conditional |',
+             '|---|---:|---|---|---|---|---:|---:|---:|']
+    fmt = lambda x: '—' if x is None else f'{x:.3f}'
+    focused = [r for r in diagnostics if r['system'] in SLOW and r['frame']=='com_subtracted'
+               and r['from_tau']==min(TIMES,key=lambda t:abs(t-1000))
+               and r['to_tau']==min(TIMES,key=lambda t:abs(t-100000))]
+    for r in focused:
+        lines.append(f"| {r['system'].removeprefix(CENTRAL)} | {r['q']} | "
+                     f"{r['from_tau']:,}–{r['to_tau']:,} | {r['category']} | "
+                     f"{fmt(r['P_from'])} → {fmt(r['P_to'])} | "
+                     f"{fmt(r['F_from'])} → {fmt(r['F_to'])} | {fmt(r['delta_C'])} | "
+                     f"{fmt(r['population_term'])} | {fmt(r['conditional_term'])} |")
+    lines+=['','### Reading the shoulder','']
+    for system in sorted({r['system'] for r in focused}):
+        rows = {r['category']:r for r in focused if r['system']==system and r['q']=='1.0'}
+        a,b,c = (rows[k] for k in CATEGORIES)
+        lines.append(f"- **{system} at q = 1.0.** The pooled correlation among neighbor retainers "
+                     f"changed from {fmt(a['F_from'])} to {fmt(a['F_to'])} as their population "
+                     f"fraction changed from {fmt(a['P_from'])} to {fmt(a['P_to'])}. "
+                     f"The walking-class correlation changed from {fmt(b['F_from'])} to "
+                     f"{fmt(b['F_to'])}. The detachment-class weighted contribution changed "
+                     f"from {fmt(c['C_from'])} to {fmt(c['C_to'])}, with population fractions "
+                     f"of {fmt(c['P_from'])} and {fmt(c['P_to'])}. These endpoint values apply to "
+                     "different sets of intervals. The lag-resolved conditional and weighted "
+                     "panels show which features persist between endpoints.")
+    lines+=['','Conditional correlations can change as the survivors in a category change. '
+             'The events resolve only chemistry sweep timing, and displacements span saved COM '
+             'frames 100 τ apart. A complete detachment does not establish a spatial hop. The '
+             'global COM subtraction uses the full star population and retains local shared '
+             'motion. The R6b walking definition includes any continuously attached distinct '
+             'neighbor edit, whereas R6 counted completed replacements.','','## Coverage','',
+             'The ensemble CSV gives the count of histories with defined conditional values. '
+             'Nominal 95% Student-t intervals appear only for three defined histories and remain '
+             'pointwise. Rare categories may produce noisy conditional averages even with many '
+             'repeated origins. Check their unique stars, origins and replica coverage before '
+             'interpreting the slopes.']
+    if config['mode']=='smoke':
+        lines+=['','This single-history smoke is a numerical test. System-level inference awaits '
+                 'the complete three-history comparisons.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root,valid,config):
+    result = root/'results'
+    identities = {receipt['history']['history_sha256']:receipt['outputs'] for _,receipt in valid}
+    if result.exists():
+        seal = read_json(result/'complete.json')
+        need(result.resolve()==result and seal['histories']==identities and
+             all((result/name).is_file() and not (result/name).is_symlink() and
+                 digest(result/name)==sha for name,sha in seal['files'].items()),
+             'existing result differs from the accepted histories or sealed files')
+        return
+    with tempfile.TemporaryDirectory(prefix='.publish-',dir=root) as work:
+        pending = Path(work)/'results'
+        pending.mkdir()
+        curves, checks = aggregate(valid)
+        diagnostics = shoulder(curves)
+        save(pending/'ensemble_curves.csv',curves)
+        save(pending/'ensemble_reconstruction.csv',checks)
+        save(pending/'shoulder_windows.csv',diagnostics)
+        report(pending/'report.md',valid,curves,diagnostics,config)
+        factory = runpy.run_path(str(HERE/'FIGURES.txt'))
+        for plot in factory['write'](pending,sorted({r['system'] for r in curves})):
+            subprocess.run([sys.executable,str(plot)],cwd=plot.parent,check=True)
+        files = {str(p.relative_to(pending)):digest(p) for p in sorted(pending.rglob('*')) if p.is_file()}
+        atomic_json(pending/'complete.json',dict(histories=identities,files=files))
+        os.rename(pending,result)

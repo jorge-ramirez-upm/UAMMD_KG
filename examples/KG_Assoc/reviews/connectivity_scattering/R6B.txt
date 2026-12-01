@@ -1,0 +1,309 @@
+"""Exact CPU connectivity-conditioned scattering using the R6 and R5b authorities."""
+import argparse
+import csv
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+R6 = runpy.run_path(str(HERE.parent/'network_transport/R6.txt'))
+R5B, R3, R4, DYNAMICS = (R6[k] for k in ('OLD','R3','R4','DYNAMICS'))
+need, digest, table, save = (R3[k] for k in ('need','digest','table','save'))
+read_json, atomic_json, batch_manifest, fresh_attempt = (
+    R5B[k] for k in ('read_json','atomic_json','batch_manifest','fresh_attempt'))
+OUT = DYNAMICS/'connectivity_conditioned_scattering_v1'
+SMOKE = DYNAMICS/'connectivity_conditioned_scattering_v1_smoke'
+CENTRAL = R6['ASSOC']
+Q = ('0.333','0.68','1.0')
+FRAMES = ('lab','com_subtracted')
+TIMES = R5B['TIMES']
+COM_FRAMES = R6['COM_FRAMES']
+CATEGORIES = ('A','B','C')
+FLAGS = ('initially_detached','new_detachment','reattached_ever_seen_neighbor',
+         'detachment_and_distinct_edit','detachment_and_connected_edit',
+         'newly_detached_reattached','newly_detached_ends_detached','newly_detached_never_reattached')
+EVENTS = ('creations','breaks','added','lost','detachment','multiplicity')
+PRODUCTS = ('curves.csv','populations.csv','reconstruction.csv')
+R5B_TOL = 3e-6
+PARTITION_TOL = 1e-12
+CXX = ('g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++')
+
+
+def preflight(smoke):
+    inputs, upstream = R6['preflight'](smoke)
+    r6_root, r5_root = R6['OUT'], R6['R5B_DIR']
+    r6_seal = read_json(r6_root/'results/complete.json')['histories']
+    r5_seal = read_json(r5_root/'results/complete.json')['history_curves']
+    r5 = read_json(r5_root/'run_manifest.json')['configuration']
+    r6 = read_json(r6_root/'run_manifest.json')['configuration']
+    jobs5 = {j['history_sha256']:j for j in r5['inputs']}
+    jobs6 = {j['history_sha256']:j for j in r6['inputs'] if j['associating']}
+    need(len(jobs6)==45 and set(jobs6)==set(r6_seal) & set(jobs6) and
+         set(jobs5)==set(r5_seal) and list(TIMES)==r5['times'] and
+         r5['cadence_tau']==100 and r5['trajectory_frames']==COM_FRAMES and
+         set(Q) <= set(r5["q"]) and
+         r5['orientation_axes']==R5B['QSCAN']['ORIENTATIONS'].tolist() and
+         r5['orientation_weights']==R5B['QSCAN']['WEIGHTS'].tolist(),
+         'R5b/R6 history scope or scattering quadrature differs')
+    result = []
+    for row, job in inputs:
+        if not job['associating']:
+            continue
+        identity = job['history_sha256']
+        ref5, receipt5 = R5B['completed'](
+            R5B['history_dir'](r5_root,jobs5[identity]),jobs5[identity],r5['q'],TIMES,True) or (None,{})
+        ref6, receipt6 = R6['completed'](
+            R6['history_dir'](r6_root,jobs6[identity]),jobs6[identity],verify=False) or (None,{})
+        need(job==jobs6[identity] and receipt5.get('curve_sha256')==r5_seal[identity] and
+             {k:v['sha256'] for k,v in receipt6.get('outputs',{}).items()}==r6_seal[identity] and
+             digest(ref6/'metrics.json')==r6_seal[identity]['metrics.json'] and
+             jobs5[identity]['frames']==list(FRAMES) and
+             all(jobs5[identity][k]==job[k] for k in ('original','com_sha256','stars','receipt_sha256')),
+             f'R5b/R6 evidence differs for {identity}')
+        metrics = read_json(ref6/'metrics.json')
+        result.append((row, dict(job, expected={k:metrics[k] for k in EVENTS},
+                                r5b_curve=str(ref5/'curve.csv'), r5b_sha256=r5_seal[identity],
+                                r6_metrics_sha256=r6_seal[identity]['metrics.json'])))
+    need(len(result)==(1 if smoke else 45) and
+         (not smoke or (result[0][1]['system_id'],result[0][1]['replica'])==(CENTRAL,'r001')),
+         'incorrect execution scope')
+    deps = list(R5B['source_paths']()) + sorted(HERE.glob('*.txt'))
+    config = dict(mode='smoke' if smoke else 'production',inputs=[j for _,j in result],
+                  q=list(Q),times=list(TIMES),cadence_tau=100,
+                  orientation_axes=r5['orientation_axes'],orientation_weights=r5['orientation_weights'],
+                  boundary='post-sweep start, ordered events in (start,end]',
+                  partition_tolerance=PARTITION_TOL,r5b_tolerance=R5B_TOL,
+                  sources=dict(upstream['source_hashes'],**{str(p.relative_to(R6['REPO'])):digest(p)
+                                                             for p in deps}))
+    return result, config
+
+
+def parse(raw, job, attempt):
+    reference = {(row['frame'],float(row['q']),int(row['time'])):float(row['Fs'])
+                 for row in table(Path(job['r5b_curve']))}
+    need(digest(Path(job['r5b_curve']))==job['r5b_sha256'],'R5b reference changed')
+    supports, phases = {}, {}
+    with raw.open(newline='') as stream:
+        events, *rows = csv.reader(stream)
+    need(events[0]=='events' and dict(zip(EVENTS,map(int,events[1:])))==job['expected'],
+         'ordered replay disagrees with R6')
+    for kind, *fields in rows:
+        if kind=='support':
+            time_tau, *counts = map(int,fields)
+            supports[time_tau*100] = counts
+        else:
+            need(kind=='phase','unknown reduction record')
+            frame,wave,lag = map(int,fields[:3])
+            phases[FRAMES[frame],Q[wave],lag*100] = list(map(float,fields[3:]))
+    need(set(supports)==set(TIMES) and len(phases)==len(FRAMES)*len(Q)*len(TIMES),
+         'incomplete reduction')
+    populations, curves, checks = [], [], []
+    for tau in TIMES:
+        support = supports[tau]
+        observations, stars, origins = support[:3],support[3:6],support[6:9]
+        flags = support[9:]
+        total = (COM_FRAMES-tau//100)*job['stars']
+        need(sum(observations)==total and len(flags)==len(FLAGS) and
+             all(0<=n<=observations[2] for n in flags) and
+             all(0<=s<=job['stars'] and 0<=o<=COM_FRAMES-tau//100 and
+                 max(s,o)<=n<=s*o for n,s,o in zip(observations,stars,origins)),
+             'invalid category support')
+        for k, label in enumerate(CATEGORIES):
+            populations.append(dict(time=tau,category=label,observations=observations[k],
+                                    stars=stars[k],origins=origins[k],P=observations[k]/total,
+                                    **dict(zip(FLAGS,flags if k==2 else ['']*len(FLAGS)))))
+        for frame in FRAMES:
+            for q in Q:
+                *sums, independent = phases[frame,q,tau]
+                contributions = [s/total for s in sums]
+                reconstructed = sum(contributions)
+                fs = independent/total
+                r5b = reference[frame,float(q),tau]
+                delta = reconstructed-fs
+                prior_delta = fs-r5b
+                need(abs(delta)<=PARTITION_TOL and abs(prior_delta)<=R5B_TOL,
+                     f'partition/R5b mismatch at {frame} q={q} t={tau}: {delta}, {prior_delta}')
+                checks.append(dict(frame=frame,q=q,time=tau,Fs=fs,reconstructed=reconstructed,
+                                   R5b=r5b,partition_delta=delta,R5b_delta=prior_delta))
+                for k, label in enumerate(CATEGORIES):
+                    n = observations[k]
+                    conditional = sums[k]/n if n else ''
+                    need(abs(conditional)<=1.000001 if n else sums[k]==0,'invalid mean')
+                    curves.append(dict(frame=frame,q=q,time=tau,category=label,F=conditional,
+                                       C=contributions[k]))
+    for name, rows in zip(PRODUCTS,(curves,populations,checks)):
+        save(attempt/name,rows)
+    return dict(max_partition_error=max(abs(r['partition_delta']) for r in checks),
+                max_R5b_error=max(abs(r['R5b_delta']) for r in checks))
+
+
+def measure(row,job,attempt,reader,reducer,config,threads):
+    start = time.monotonic()
+    path = Path(job['original'])
+    folder = path.parent
+    pins = {}
+    bindings = dict(job['bindings'],**{path.name:job['com_sha256']})
+    for name, sha in bindings.items():
+        R3['pin'](folder/name,sha,pins)
+    meta = R4['metadata_for'](path)
+    ids = meta['molecule_ids']
+    need(ids==list(range(1,job['stars']+1)) and meta['origin_id']==str(folder/'run') and
+         meta['dt']==.01 and meta['cadence_steps']==10000 and
+         meta['origin_step']==int(row['start_step']) and
+         int(row['end_step'])-meta['origin_step']==COM_FRAMES*10000,'COM metadata differs')
+    state = Path(row['production_initialization'])
+    restart = Path(row['e2_parent_prefix']+'.assoc_restart')
+    R3['pin'](state,row['initialization_sha256'],pins)
+    R3['pin'](restart,row['e2_associations_sha256'],pins)
+    geometry = R3['read_system'](state,2)
+    atoms = {a:geometry['atom_to_star'][a] for a in geometry['stickers']}
+    with (folder/'run.events').open() as stream:
+        headers = [next(stream) for _ in range(3)]
+    fields = dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+    fields.update(start_step=int(fields['start_step']),dt=float(fields['dt']),
+                  initial_state_seed=int(fields['initial_state_seed']))
+    need(fields['start_step']==meta['origin_step'] and fields['dt']==.01 and
+         fields['Nevery']=='100','event times differ')
+    pairs = R3['read_restart'](restart,geometry,fields)
+
+    with tempfile.TemporaryDirectory(prefix='kg-r6b-history-') as name:
+        work = Path(name)
+        binary,mapping,idfile,params,raw = (work/n for n in ('com','map','ids','params','reduced'))
+        idfile.write_text(' '.join(map(str,ids)))
+        with mapping.open('x') as out:
+            out.write(f"{row['start_step']} {row['end_step']} {max(atoms)} {len(ids)} "
+                      f"{len(atoms)} {len(pairs)}\n")
+            for a,mol in sorted(atoms.items()):
+                out.write(f'{a} {mol}\n')
+            for a,b in sorted(pairs):
+                out.write(f'{a} {b}\n')
+        with params.open('x') as out:
+            for axis,weight in zip(config['orientation_axes'],config['orientation_weights']):
+                print(*axis,weight,file=out)
+            print(*Q,file=out)
+            print(*(t//100 for t in TIMES),file=out)
+        subprocess.run([str(reader),str(path),str(binary),str(idfile),str(meta['origin_step']),
+                        '10000',str(COM_FRAMES)],check=True)
+        with raw.open('x') as stream:
+            subprocess.run([str(reducer),str(mapping),*(str(folder/n) for n in R6['INPUTS']),
+                            str(binary),str(params)],stdout=stream,check=True,
+                           env=dict(os.environ,OMP_NUM_THREADS=str(threads),OMP_DYNAMIC='FALSE'))
+        checks = parse(raw,job,attempt)
+    need(all(R3['signature'](p)==sig for p,sig in pins.items()),'original changed during scan')
+    outputs = {n:dict(bytes=(attempt/n).stat().st_size,sha256=digest(attempt/n)) for n in PRODUCTS}
+    atomic_json(attempt/'complete.json',dict(history=job,outputs=outputs,
+                                            seconds=time.monotonic()-start,**checks))
+
+
+def completed(root,job,verify=True):
+    parent = root/'histories'/job['system_id']/job['replica']
+    need(parent.resolve()==parent,'redirected history output directory')
+    for attempt in sorted(parent.glob('attempt-*'),reverse=True):
+        marker = attempt/'complete.json'
+        if attempt.is_symlink() or marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            receipt = read_json(marker)
+            if (receipt['history']==job and set(receipt['outputs'])==set(PRODUCTS) and
+                all((attempt/n).is_file() and not (attempt/n).is_symlink() and
+                    (attempt/n).stat().st_size==record['bytes'] and
+                    (not verify or digest(attempt/n)==record['sha256'])
+                    for n,record in receipt['outputs'].items())):
+                return attempt,receipt
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+    return None
+
+
+def build(reader,reducer):
+    subprocess.run([*CXX,str(R6['READER']),'-o',str(reader)],check=True)
+    subprocess.run([*CXX,'-fopenmp','-I',str(HERE.parent/'bond_network_rheology'),
+                    str(HERE/'REDUCE.txt'),'-o',str(reducer)],check=True)
+
+
+def execute(root,inputs,config,threads):
+    root.mkdir(exist_ok=True)
+    lock = root/'.run.lock'
+    need(not lock.is_symlink(),'redirected run lock')
+    with lock.open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        batch_manifest(root,config)
+        valid = []
+        with tempfile.TemporaryDirectory(prefix='kg-r6b-cpu-') as name:
+            reader,reducer = Path(name)/'reader',Path(name)/'reducer'
+            for row,job in inputs:
+                label = f"{job['system_id']}/{job['replica']}"
+                result = completed(root,job)
+                if result is None:
+                    print(f'{len(valid)}/{len(inputs)} complete | {label}',flush=True)
+                    if not reader.exists():
+                        build(reader,reducer)
+                    parent = root/'histories'/job['system_id']/job['replica']
+                    measure(row,job,fresh_attempt(parent),reader,reducer,config,threads)
+                    result = completed(root,job)
+                    need(result is not None,'history completion failed readback')
+                    label += f" | {result[1]['seconds']:.1f} s"
+                else:
+                    label += ' | authenticated reuse'
+                valid.append(result)
+                print(f'{len(valid)}/{len(inputs)} complete | {label}',flush=True)
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root,valid,config)
+    print(f'PASS results at {root}/results',flush=True)
+
+
+def status(root):
+    manifest = root/'run_manifest.json'
+    if not manifest.is_file():
+        print(f'No run manifest at {root}')
+        return
+    jobs = read_json(manifest)['configuration']['inputs']
+    pending = [f"{j['system_id']}/{j['replica']}" for j in jobs if not completed(root,j,False)]
+    print(f'{len(jobs)-len(pending)}/{len(jobs)} history completion records at {root}')
+    if pending:
+        print(f'Next pending: {pending[0]}')
+    print(f"Results seal: {(root/'results/complete.json').is_file()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode in ('check','smoke','execute','status'):
+        modes.add_argument('--'+mode,action='store_true')
+    parser.add_argument('--threads',type=int,default=4)
+    parser.add_argument('--output',type=Path,help='new version under canonical dynamics directory')
+    args = parser.parse_args()
+    root = (args.output or (SMOKE if args.smoke else OUT)).absolute()
+    need(root.parent==DYNAMICS and root.resolve()==root and
+         root.name.startswith('connectivity_conditioned_scattering_v') and
+         (not args.smoke or root==SMOKE) and
+         (not args.execute or not root.name.endswith('_smoke')) and args.threads>0,
+         'invalid output directory or thread count')
+    if args.status:
+        status(root)
+        return
+    need(shutil.which('g++') and os.access(DYNAMICS,os.W_OK|os.X_OK) and
+         (not root.exists() or (root.is_dir() and os.access(root,os.W_OK|os.X_OK))),
+         'g++ and writable canonical output are required')
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} associating histories | {len(TIMES)} lags | q={", ".join(Q)} | {root}',
+          flush=True)
+    manifest = root/'run_manifest.json'
+    if manifest.exists():
+        need(read_json(manifest)['configuration']==config,'incompatible output configuration')
+    if args.check:
+        with tempfile.TemporaryDirectory(prefix='kg-r6b-probe-') as name:
+            subprocess.run(['g++','-fopenmp','-x','c++','-','-o',str(Path(name)/'probe')],
+                           input='int main(){return 0;}\n',text=True,check=True)
+        print('PASS lightweight preflight')
+    else:
+        execute(root,inputs,config,args.threads)
+
+
+if __name__=='__main__':
+    main()

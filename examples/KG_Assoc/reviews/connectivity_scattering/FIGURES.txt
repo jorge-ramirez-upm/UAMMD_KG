@@ -1,0 +1,46 @@
+"""Write individually editable, CSV-only plot programs with explicit settings."""
+from pathlib import Path
+from pprint import pformat
+
+HERE = Path(__file__).resolve().parent
+CENTRAL = 'F04_N010_RP080_'
+SLOW = (CENTRAL+'EE08_EA10',CENTRAL+'EE12_EA04')
+
+
+def write(result,systems):
+    figures = result/'figures'
+    figures.mkdir()
+    central = [s for s in systems if s.startswith(CENTRAL)]
+    ea = [s for s in central if '_EE08_' in s]
+    ee = [s for s in central if s.endswith('_EA04')]
+    # Include the common baseline once per figure.
+    series = ea+[s for s in ee if s not in ea]
+    focus = [s for s in SLOW if s in systems]
+    definitions = [
+        ('connectivity_fractions','population',series,'1.0',False),
+        ('conditional_and_weighted_q1p0','paired',series,'1.0',False),
+        ('conditional_and_weighted_q0p68','paired',series,'0.68',False),
+        ('conditional_and_weighted_q0p333','paired',series,'0.333',False),
+        ('lab_vs_com_subtracted','frames',focus,'1.0',False),
+        ('shoulder_signed','shoulder',focus,'1.0',False),
+        ('shoulder_positive','shoulder',focus,'1.0',True),
+        ('associating_system_overview','overview',systems,'1.0',False),
+    ]
+    for name,kind,selection,q,positive in definitions:
+        if not selection:
+            continue
+        path = figures/f'{name}.py'
+        settings = dict(kind=kind,systems=selection,q=q,positive=positive,max_columns=4,
+                        frame='com_subtracted',colors=['#1768ac','#be5103','#64318e'],
+                        markersize=2,linewidth=1.35,font_size=9,dpi=180,
+                        formats=['pdf','png'],xlim=None,ylim=None)
+        header = ('"""Regenerate this R6b figure with python3 SCRIPT.py.\n\n'
+                  'Uses ../ensemble_curves.csv and ../ensemble_reconstruction.csv only.\n'
+                  'Times are in tau and q in inverse sigma. Lines show ensemble means or\n'
+                  'population-pooled conditionals. No pointwise uncertainty bands are shown.\n'
+                  'Thin conditional segments indicate incomplete history coverage or <10 stars.\n'
+                  'Positive-only figures break lines at nonpositive or undefined values.\n'
+                  '"""\n\n')
+        path.write_text(header+'CONFIG = '+pformat(settings,sort_dicts=False)+'\n\n'
+                        +(HERE/'PLOT.txt').read_text())
+        yield path

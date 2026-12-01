@@ -1,0 +1,116 @@
+import csv
+from collections import defaultdict
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+import numpy as np
+
+
+def data(root):
+    q = CONFIG['q']
+    systems = set(CONFIG['systems'])
+    tables = []
+    for name,category in [('ensemble_curves.csv',True),('ensemble_reconstruction.csv',False)]:
+        groups = defaultdict(list)
+        with (root/name).open(newline='') as stream:
+            for row in csv.DictReader(stream):
+                if row['q']==q and row['system'] in systems:
+                    key = (row['system'],row['frame'])
+                    if category:
+                        key += (row['category'],)
+                    groups[key].append(row)
+        tables.append({key:sorted(rows,key=lambda row:int(row['time'])) for key,rows in groups.items()})
+    return tables
+
+
+def line(ax,rows,key,color,style='-',alpha=1.,support=None):
+    t = np.array([int(r['time']) for r in rows])
+    values = np.array([float(r[key]) if r[key] else np.nan for r in rows])
+    if CONFIG['positive']:
+        values[values<=0] = np.nan
+    if support is not None:
+        values = np.where(support,values,np.nan)
+    ax.plot(t,values,style,color=color,alpha=alpha,lw=CONFIG['linewidth'],
+            ms=CONFIG['markersize'])
+
+
+def panel(ax,curves,refs,sid,frame,field):
+    for category,color in zip('ABC',CONFIG['colors']):
+        rows = curves[sid,frame,category]
+        if field=='F_population_pooled':
+            solid = np.array([int(r['F_n'])==int(r['histories']) and
+                              int(r['stars'])>=10*int(r['histories']) for r in rows])
+            line(ax,rows,field,color,alpha=.27)
+            line(ax,rows,field,color,support=solid)
+        else:
+            line(ax,rows,field,color)
+    if field=='C_mean':
+        line(ax,refs[sid,frame],'R5b_mean','black','--')
+        line(ax,refs[sid,frame],'reconstructed','#808080',':')
+    if not CONFIG['positive'] and field!='P_mean':
+        ax.axhline(0,color='.8',lw=.6)
+    ax.set_xscale('log')
+    if CONFIG['positive']:
+        ax.set_yscale('log')
+    if CONFIG['xlim']:
+        ax.set_xlim(CONFIG['xlim'])
+    if CONFIG['ylim']:
+        ax.set_ylim(CONFIG['ylim'])
+    ax.grid(color='.93',lw=.55)
+    ax.set_ylabel({'P_mean':'Population P','F_population_pooled':'Conditional F',
+                   'C_mean':'Weighted C'}[field])
+
+
+def main():
+    directory = Path(__file__).resolve().parent
+    curves,refs = data(directory.parent)
+    plt.rcParams.update({'font.size':CONFIG['font_size'],'pdf.fonttype':42})
+    systems = CONFIG['systems']
+    kind = CONFIG['kind']
+    paired = kind in ('paired','frames','shoulder')
+    cols = min(CONFIG['max_columns'],len(systems))
+    rows = (len(systems)+cols-1)//cols*(2 if paired else 1)
+    fig,axes = plt.subplots(rows,cols,squeeze=False,figsize=(3.05*cols,2.3*rows+.8),
+                            sharex=True,layout='constrained')
+    for index,sid in enumerate(systems):
+        row,col = divmod(index,cols)
+        frame = CONFIG['frame']
+        fields = {'population':['P_mean'],'overview':['C_mean'],
+                  'paired':['F_population_pooled','C_mean'],
+                  'shoulder':['F_population_pooled','C_mean'],
+                  'frames':['C_mean','C_mean']}[kind]
+        for j,field in enumerate(fields):
+            ax = axes[row*len(fields)+j,col]
+            reference_frame = ('lab','com_subtracted')[j] if kind=='frames' else frame
+            panel(ax,curves,refs,sid,reference_frame,field)
+            if j==0 or kind=='frames':
+                label = sid.removeprefix('F04_N010_RP080_')
+                ax.set_title(label+(' · '+reference_frame if kind=='frames' else ''),fontsize=8)
+            if kind=='shoulder':
+                ax.axvspan(1000,100000,color='.85',alpha=.25,zorder=-2)
+            if row==(len(systems)-1)//cols and j==len(fields)-1:
+                ax.set_xlabel('Lag time (τ)')
+    for index in range(len(systems),((len(systems)+cols-1)//cols)*cols):
+        row,col = divmod(index,cols)
+        for j in range(2 if paired else 1):
+            axes[row*(2 if paired else 1)+j,col].set_visible(False)
+    legend = [Line2D([],[],color=color,label=label) for color,label in
+              zip(CONFIG['colors'],['A · retaining','B · walking','C · detachment'])]
+    if kind!='population':
+        legend += [Line2D([],[],color='black',ls='--',label='R5b total'),
+                   Line2D([],[],color='#808080',ls=':',label='Reconstructed total')]
+    frame_label = 'lab and com_subtracted' if kind=='frames' else CONFIG['frame']
+    q_label = '' if kind=='population' else f" · q = {CONFIG['q']} σ⁻¹"
+    fig.suptitle(f'{frame_label}{q_label}',y=.997)
+    axes[0,0].legend(handles=legend,fontsize=6,loc='best',framealpha=.8)
+    for fmt in CONFIG['formats']:
+        metadata = {'CreationDate':None,'ModDate':None} if fmt=='pdf' else {'Software':'R6b'}
+        fig.savefig(Path(__file__).with_suffix('.'+fmt),dpi=CONFIG['dpi'],metadata=metadata)
+    plt.close(fig)
+
+
+if __name__=='__main__':
+    main()

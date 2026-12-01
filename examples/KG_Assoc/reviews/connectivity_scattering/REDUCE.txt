@@ -1,0 +1,314 @@
+// CPU replay of the R6 ordered network and direct conditional phase products.
+#define main r3_scanner_main
+#include "SCAN.txt"
+#undef main
+#include <cmath>
+#include <iomanip>
+#include <map>
+
+using Vec = std::array<double, 3>;
+using Phase = std::array<float, 8>;
+using Counts = std::array<long long, 11>;
+
+struct State {
+  int edits=0, detach=0, attach=0, old=0, connected_edit=0;
+  bool attached=false;
+};
+
+struct Network {
+  int stars;
+  std::vector<std::map<int,int>> neighbors;
+  std::vector<State> state;
+  std::vector<unsigned char> seen;
+  Counts totals{};
+
+  explicit Network(int n) : stars(n), neighbors(n), state(n), seen(std::size_t(n)*n) {}
+
+  void update(int a, int b, bool make, bool seed) {
+    if (a==b) {
+      return;  // Intramolecular bonds are checked by the sticker replay.
+    }
+    auto& bonds=neighbors[a];
+    auto& s=state[a];
+    const bool was_attached=s.attached;
+    int& count=bonds[b];
+    count += make ? 1 : -1;
+    check(count>=0,"invalid network multiplicity");
+    const bool changed=count==0 || (make && count==1);
+    if (!count) {
+      bonds.erase(b);
+    }
+    s.attached=!bonds.empty();
+    auto& encountered=seen[std::size_t(a)*stars+b];
+    if (!seed && changed) {
+      ++s.edits;
+      ++totals[make ? 0 : 1];
+      if (!s.attached) {
+        ++s.detach;
+        ++totals[2];
+      } else if (!was_attached) {
+        ++s.attach;
+        s.old+=encountered;
+      } else {
+        ++s.connected_edit;
+      }
+    } else if (!seed) {
+      ++totals[3];
+    }
+    if (make) {
+      encountered=1;
+    }
+  }
+};
+
+int category(const State& start,const State& end) {
+  if (!start.attached || end.detach>start.detach) {
+    return 2;
+  }
+  return end.edits>start.edits ? 1 : 0;
+}
+
+void flags(Counts& counts,const State& start,const State& end) {
+  const bool initial=!start.attached;
+  const bool detached=end.detach>start.detach;
+  counts[0]+=initial;
+  counts[1]+=detached;
+  counts[2]+=end.old>start.old;
+  counts[3]+=(initial || detached) && end.edits>start.edits;
+  counts[4]+=(initial || detached) && end.connected_edit>start.connected_edit;
+  counts[5]+=!initial && detached && end.attach>start.attach;
+  counts[6]+=!initial && detached && !end.attached;
+  counts[7]+=!initial && detached && end.attach==start.attach;
+}
+
+std::vector<State> replay(char** argv, int& stars, int& frames) {
+  std::ifstream mapping(argv[1]);
+  int start,end,atoms,stickers,initial;
+  check(bool(mapping>>start>>end>>atoms>>stars>>stickers>>initial)
+        && end>start && (end-start)%10000==0 && stars>0 && atoms>0,"invalid map");
+  frames=(end-start)/10000;
+  Network network(stars);
+  std::vector<int> molecule(atoms+1),partner(atoms+1),seen(atoms+1);
+  for (int i=0; i<stickers; ++i) {
+    int a,mol;
+    check(bool(mapping>>a>>mol) && a>0 && a<=atoms && !molecule[a]
+          && mol>0 && mol<=stars,"invalid sticker map");
+    molecule[a]=mol;
+  }
+  auto match=[&](Pair p) {
+    check(p.a>0 && p.a<p.b && p.b<=atoms && p.mol_a==molecule[p.a] &&
+          p.mol_b==molecule[p.b] && p.mol_a>0 && p.mol_b>0,"invalid sticker pair");
+  };
+  auto apply=[&](int a,int b,bool make,bool seed) {
+    check(make ? !partner[a] && !partner[b] : partner[a]==b && partner[b]==a,
+          "invalid ordered sticker event");
+    partner[a]=make ? b : 0;
+    partner[b]=make ? a : 0;
+    network.update(molecule[a]-1,molecule[b]-1,make,seed);
+    if (molecule[a]!=molecule[b]) {
+      network.update(molecule[b]-1,molecule[a]-1,make,seed);
+    }
+  };
+  for (int i=0; i<initial; ++i) {
+    int a,b;
+    check(bool(mapping>>a>>b) && a>0 && a<b && b<=atoms && molecule[a] && molecule[b],
+          "invalid initial pair");
+    apply(a,b,true,true);
+  }
+  File events(argv[2]),topology(argv[3]),final(argv[4]);
+  auto event=next_event(events);
+  int previous=start,makes=0,breaks=0,frame=0;
+  std::vector<State> states;
+  states.reserve(std::size_t(frames)*stars);
+  auto verify_pair=[&](char* cursor,int tag) {
+    check(cursor,"truncated topology");
+    const auto p=read_pair(cursor);
+    match(p);
+    check(partner[p.a]==p.b && seen[p.a]!=tag,"topology pair differs");
+    seen[p.a]=tag;
+  };
+  while (char* cursor=topology.next()) {
+    check(std::string(cursor,6)=="FRAME ","missing topology frame");
+    cursor+=6;
+    const int at=integer(cursor);
+    skip_time(cursor);
+    const int pairs=integer(cursor);
+    check(frame<frames && at==start+(frame+1)*10000,"wrong topology cadence");
+    while (event.type && event.step<=at) {
+      check(event.step>start && event.step>=previous && (event.step-start)%100==0,
+            "invalid event order");
+      previous=event.step;
+      match(event.pair);
+      const bool make=event.type=='C';
+      makes+=make;
+      breaks+=!make;
+      apply(event.pair.a,event.pair.b,make,false);
+      event=next_event(events);
+    }
+    check(pairs==initial+makes-breaks,"topology bond count differs");
+    ++frame;
+    for (int i=0; i<pairs; ++i) {
+      verify_pair(topology.next(),frame);
+    }
+    states.insert(states.end(),network.state.begin(),network.state.end());
+  }
+  check(frame==frames && !event.type,"missing topology frames or extra events");
+  int final_count=0;
+  while (char* cursor=final.next()) {
+    verify_pair(cursor,-1);
+    ++final_count;
+  }
+  check(final_count==initial+makes-breaks,"final bond count differs");
+  std::cerr << "Verified " << frames << " topology frames and endpoint\n";
+  std::cout << "events," << makes << ',' << breaks;
+  for (int i=0; i<4; ++i) {
+    std::cout << ',' << network.totals[i];
+  }
+  std::cout << '\n';
+  return states;
+}
+
+struct Reduction {
+  Counts flags{};
+  std::array<long long,3> observations{}, origins{}, stars{};
+  std::array<double,3> sum{};
+  double unconditional=0;
+};
+
+Reduction reduce(const std::vector<State>& states,const std::vector<Phase>& phases,
+                 int stars,int frames,int lag,bool support) {
+  Reduction result;
+  std::vector<unsigned char> contributing(stars);
+  for (int origin=0; origin<frames-lag; ++origin) {
+    unsigned used=0;
+    double total=0;
+    const auto offset=std::size_t(origin)*stars;
+    const auto next=offset+std::size_t(lag)*stars;
+    for (int star=0; star<stars; ++star) {
+      const auto a=offset+star,b=next+star;
+      const int k=category(states[a],states[b]);
+      float value=0;
+      for (int i=0; i<8; ++i) {
+        value+=phases[a][i]*phases[b][i];
+      }
+      result.sum[k]+=value;
+      total+=value;
+      if (support) {
+        ++result.observations[k];
+        const unsigned bit=1u<<k;
+        used|=bit;
+        contributing[star]|=bit;
+        if (k==2) {
+          flags(result.flags,states[a],states[b]);
+        }
+      }
+    }
+    result.unconditional+=total;
+    if (support) {
+      for (int k=0; k<3; ++k) {
+        result.origins[k]+=(used>>k)&1;
+      }
+    }
+  }
+  for (auto mask : contributing) {
+    for (int k=0; k<3; ++k) {
+      result.stars[k]+=(mask>>k)&1;
+    }
+  }
+  return result;
+}
+
+int main(int argc,char** argv) try {
+  check(argc==7,"usage: reduce map events topology final COM parameters");
+  int stars=0,frames=0;
+  const auto states=replay(argv,stars,frames);
+  std::vector<Vec> positions(states.size());
+  static_assert(sizeof(Vec)==3*sizeof(double));
+  std::ifstream coordinates(argv[5],std::ios::binary);
+  coordinates.read(reinterpret_cast<char*>(positions.data()),positions.size()*sizeof(Vec));
+  check(coordinates.good() && coordinates.peek()==EOF,"COM binary size differs");
+  std::ifstream params(argv[6]);
+  std::array<Vec,4> axes;
+  std::array<double,4> weights;
+  for (int j=0; j<4; ++j) {
+    auto& [x,y,z]=axes[j];
+    check(bool(params>>x>>y>>z>>weights[j]) && weights[j]==.25,"invalid orientation quadrature");
+  }
+  std::array<double,3> qs;
+  check(bool(params>>qs[0]>>qs[1]>>qs[2]),"missing wavevectors");
+  std::vector<int> lags;
+  for (int lag; params>>lag;) {
+    check(lag>0 && lag<frames,"invalid COM lag");
+    lags.push_back(lag);
+  }
+  check(!lags.empty() && params.eof(),"invalid lag grid");
+  std::vector<Vec> mean(frames), first(positions.begin(),positions.begin()+stars);
+  for (int frame=0; frame<frames; ++frame) {
+    for (int star=0; star<stars; ++star) {
+      auto& point=positions[std::size_t(frame)*stars+star];
+      for (int i=0; i<3; ++i) {
+        point[i]-=first[star][i];
+        mean[frame][i]+=point[i];
+      }
+    }
+    for (double& value : mean[frame]) {
+      value/=stars;
+    }
+  }
+
+  std::vector<Phase> phases(states.size());
+  std::cout << std::setprecision(17);
+  for (int frame_type=0; frame_type<2; ++frame_type) {
+    for (int wave=0; wave<3; ++wave) {
+      const double q=qs[wave];
+      std::cerr << (frame_type ? "com_subtracted" : "lab") << " q=" << q << '\n';
+#pragma omp parallel for schedule(static)
+      for (int frame=0; frame<frames; ++frame) {
+        for (int star=0; star<stars; ++star) {
+          const auto index=std::size_t(frame)*stars+star;
+          auto point=positions[index];
+          if (frame_type) {
+            for (int i=0; i<3; ++i) {
+              point[i]-=mean[frame][i];
+            }
+          }
+          for (int j=0; j<4; ++j) {
+            const auto& d=axes[j];
+            const double angle=q*(d[0]*point[0]+d[1]*point[1]+d[2]*point[2]);
+            phases[index][2*j]=static_cast<float>(std::cos(angle)*.5);
+            phases[index][2*j+1]=static_cast<float>(std::sin(angle)*.5);
+          }
+        }
+      }
+      const bool support=frame_type==0 && wave==0;
+      std::vector<Reduction> values(lags.size());
+#pragma omp parallel for schedule(dynamic,1)
+      for (int i=0; i<static_cast<int>(lags.size()); ++i) {
+        values[i]=reduce(states,phases,stars,frames,lags[i],support);
+      }
+      for (std::size_t i=0; i<lags.size(); ++i) {
+        const auto& value=values[i];
+        if (support) {
+          std::cout << "support," << lags[i];
+          for (const auto& counts : {value.observations,value.stars,value.origins}) {
+            for (auto n : counts) {
+              std::cout << ',' << n;
+            }
+          }
+          for (int flag=0; flag<8; ++flag) {
+            std::cout << ',' << value.flags[flag];
+          }
+          std::cout << '\n';
+        }
+        std::cout << "phase," << frame_type << ',' << wave << ',' << lags[i];
+        for (auto sum : value.sum) {
+          std::cout << ',' << sum;
+        }
+        std::cout << ',' << value.unconditional << '\n';
+      }
+    }
+  }
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}
