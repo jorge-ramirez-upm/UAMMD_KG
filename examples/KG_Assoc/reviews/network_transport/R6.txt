@@ -1,0 +1,298 @@
+"""CPU workflow for ordered star-neighbor events and sampled COM displacements."""
+import argparse
+import csv
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE=Path(__file__).resolve().parent
+REPO=HERE.parents[3]
+OLD=runpy.run_path(str(HERE.parent/'scattering_detailed_q/R5B.txt'))
+R3,R4,DATA=(OLD[k] for k in ('R3','R4','DATA'))
+table,save,need,digest=(R3[k] for k in ('table','save','need','digest'))
+atomic_json,read_json,batch_manifest,fresh_attempt=(OLD[k] for k in
+    ('atomic_json','read_json','batch_manifest','fresh_attempt'))
+DYNAMICS=DATA/'analysis/dynamics'
+OUT=DYNAMICS/'walking_hopping_v1'
+SMOKE=DYNAMICS/'walking_hopping_v1_smoke'
+READER=OLD['READER']
+R3_DIR=DYNAMICS/'bond_kinetics_v1'
+R5B_DIR=DYNAMICS/'com_self_scattering_detailed_q_v1'
+ASSOC='F04_N010_RP080_EE08_EA10'
+CONTROL='F04_N010_RP080_NONASSOC'
+INPUTS=('run.events','run.topology','run.final_associations')
+PRODUCTS=('metrics.json','mobility.csv','cross.csv','histograms.csv','detachment_times.csv','detachments.csv.gz')
+CATEGORIES=('connected_unchanged','walking','detached','mixed','control')
+FRAMES=('lab','com_subtracted','local')
+COM_FRAMES=10000
+
+
+def references():
+    return dict(continuous=R3_DIR/'history.csv',r3=R3_DIR/'comparison.csv',
+                partner=DYNAMICS/'partner_persistence_v1/systems.csv',
+                transport=DYNAMICS/'com_transport_v1/system_metrics.csv',
+                viscosity=DATA/'analysis/rheology/green_kubo_v1/viscosity.csv',
+                scattering=R5B_DIR/'results/relaxation_times.csv',
+                decay=R5B_DIR/'results/diagnostics/local_decay.csv')
+
+
+def preflight(smoke):
+    rows,base,_=OLD['load_inputs']()
+    old={(r['system_id'],r['replica']):r for r in table(R3_DIR/'history.csv')}
+    need(len(old)==45 and rows==table(R3_DIR/'input_manifest.csv'),'R3 manifests differ')
+    receipt=read_json(R5B_DIR/'results/complete.json')
+    observed={r['history_sha256'] for r in rows}
+    need(set(receipt['history_curves'])==observed,'R5b history scope differs')
+    refs=references()
+    for path in (refs['scattering'],refs['decay']):
+        need(digest(path)==receipt['tables'][str(path.relative_to(R5B_DIR/'results'))],
+             'R5b joined result differs from receipt')
+    result=[]
+    for row,identity in zip(rows,base):
+        key=identity['system_id'],identity['replica']
+        if smoke and key not in ((ASSOC,'r001'),(CONTROL,'r001')):
+            continue
+        folder=DATA/row['canonical_directory']
+        record=read_json(folder/'validated.json')
+        hashes=json.loads(row['output_sha256'])
+        sizes={}
+        commitments={}
+        for name in INPUTS:
+            path=folder/name
+            info=record['numerical']['endpoint']['files'][name]
+            need(path.is_file() and not path.is_symlink() and path.stat().st_size==info['size']
+                 and hashes[name]==record['output_sha256'][str(path.resolve())]==info['sha256'],
+                 f'event/topology bound payload differs: {path}')
+            sizes[name]=info['size']
+            commitments[name]=hashes[name]
+        assoc=row['category']=='associating'
+        if assoc:
+            for field in ('production_initialization','e2_parent_prefix'):
+                need(Path(row[field]+('.assoc_restart' if field=='e2_parent_prefix' else '')).is_file(),
+                     'missing accepted E2 starting state')
+        job={k:v for k,v in identity.items() if k!='frames'}
+        job.update(associating=assoc,bindings=commitments,event_topology_bytes=sum(sizes.values()),
+                   expected_events={k:int(old[key][v]) if assoc else 0
+                                    for k,v in [('creations','creations'),('breaks','breaks')]})
+        result.append((row,job))
+    files=[*sorted(HERE.glob('*.txt')),READER,HERE.parent/'bond_network_rheology/SCAN.txt',
+           HERE.parent/'scattering_detailed_q/R5B.txt',HERE.parent/'bond_network_rheology/ANALYZE.txt',
+           HERE.parent/'molecular_transport/MSD.txt']
+    config=dict(mode='smoke' if smoke else 'production',inputs=[j for _,j in result],
+                source_hashes={str(p.relative_to(REPO)):digest(p) for p in files},
+                reference_hashes={k:digest(p) for k,p in refs.items()},
+                COM_stride_tau=100,chemistry_stride_tau=1,minimum_detached_tau=[100,200])
+    return result,config
+
+
+def parse_metrics(path,attempt,job):
+    e,t,d,h,x={},[],[],[],[]
+    for row in csv.reader(path.open()):
+        tag,*v=row
+        if tag=='E':
+            e[v[0]]=int(v[1])
+        elif tag=='T':
+            t.append(dict(kind=v[0],value=int(v[1]),count=int(v[2])))
+        elif tag=='D':
+            d.append(dict(category=v[0],frame=v[1],count=int(v[2]),sum_sq=float(v[3]),
+                          sum_x=float(v[4]),sum_y=float(v[5]),sum_z=float(v[6])))
+        elif tag=='H':
+            h.append(dict(category=v[0],frame=v[1],kind=v[2],bin=int(v[3]),count=int(v[4])))
+        elif tag=='X':
+            x.append(dict(frame=v[0],previous=v[1],current=v[2],count=int(v[3]),sum_dot=float(v[4])))
+        else:
+            raise ValueError(f'unknown scanner record {tag}')
+    need(len(d)==19 and len(x)==75 and all(e[k]==n for k,n in job['expected_events'].items()),
+         'scanner output differs from validated campaign counts')
+    expected=job['stars']*(COM_FRAMES-1)
+    for frame in ('lab','com_subtracted'):
+        need(sum(r['count'] for r in d if r['frame']==frame and r['category'] in CATEGORIES)==expected
+             and sum(r['count'] for r in x if r['frame']==frame)==job['stars']*(COM_FRAMES-2),
+             'COM interval or cross-term count differs')
+    mixed=next(r['count'] for r in d if r['category']=='mixed' and r['frame']=='lab')
+    need(mixed==sum(e[k] for k in ('mixed_walk_detach','mixed_detach','mixed_unpaired_edit')),
+         'mixed interval accounting differs')
+    for row in d:
+        for kind,count in [('magnitude',row['count']),('signed_component',3*row['count'])]:
+            need(sum(p['count'] for p in h if p['kind']==kind and p['category']==row['category']
+                     and p['frame']==row['frame'])==count,'histogram count differs')
+    atomic_json(attempt/'metrics.json',e)
+    save(attempt/'mobility.csv',d)
+    save(attempt/'cross.csv',x)
+    save(attempt/'histograms.csv',h)
+    if t:
+        save(attempt/'detachment_times.csv',t)
+    else:
+        (attempt/'detachment_times.csv').write_text('kind,value,count\n')
+
+
+def measure(row,job,attempt,reader,scanner):
+    begin=time.monotonic()
+    path=Path(job['original'])
+    folder=path.parent
+    pins={}
+    for name,value in dict(job['bindings'],**{path.name:job['com_sha256']}).items():
+        R3['pin'](folder/name,value,pins)
+    meta=R4['metadata_for'](path)
+    ids=meta['molecule_ids']
+    need(ids==list(range(1,job['stars']+1)) and meta['origin_id']==str(folder/'run')
+         and meta['dt']==.01 and meta['cadence_steps']==10000
+         and meta['origin_step']==int(row['start_step'])
+         and int(row['end_step'])-meta['origin_step']==COM_FRAMES*10000,'COM metadata differs')
+    atoms,pairs={},set()
+    if job['associating']:
+        state=Path(row['production_initialization'])
+        restart=Path(row['e2_parent_prefix']+'.assoc_restart')
+        R3['pin'](state,row['initialization_sha256'],pins)
+        R3['pin'](restart,row['e2_associations_sha256'],pins)
+        geometry=R3['read_system'](state,2)
+        atoms={a:geometry['atom_to_star'][a] for a in geometry['stickers']}
+        with (folder/'run.events').open() as stream:
+            headers=[next(stream) for _ in range(3)]
+        fields=dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+        fields.update(start_step=int(fields['start_step']),dt=float(fields['dt']),
+                      initial_state_seed=int(fields['initial_state_seed']))
+        need(fields['start_step']==meta['origin_step'] and fields['dt']==.01
+             and fields['Nevery']=='100','event times differ')
+        pairs=R3['read_restart'](restart,geometry,fields)
+    with tempfile.TemporaryDirectory(prefix='kg-r6-history-') as name:
+        work=Path(name)
+        binary,mapping,idfile=work/'com.bin',work/'map',work/'ids'
+        idfile.write_text(' '.join(map(str,ids)))
+        with mapping.open('x') as out:
+            out.write(f"{row['start_step']} {row['end_step']} {max(atoms,default=0)} {len(ids)} "
+                      f"{len(atoms)} {len(pairs)} 100 {int(not job['associating'])}\n")
+            for a,mol in sorted(atoms.items()):
+                out.write(f'{a} {mol}\n')
+            for a,b in sorted(pairs):
+                out.write(f'{a} {b}\n')
+        subprocess.run([str(reader),str(path),str(binary),str(idfile),str(meta['origin_step']),
+                        '10000',str(COM_FRAMES)],check=True)
+        print(f"  ordered events, topology and COM intervals for {job['system_id']}/{job['replica']}",
+              flush=True)
+        raw=work/'scan.csv'
+        with raw.open('x') as stream:
+            subprocess.run([str(scanner),str(mapping),*(str(folder/n) for n in INPUTS),str(binary),
+                            str(attempt/'detachments.csv.gz')],stdout=stream,check=True)
+        parse_metrics(raw,attempt,job)
+    need(all(R3['signature'](p)==sig for p,sig in pins.items()),'original changed during scan')
+    atomic_json(attempt/'complete.json',dict(history=job,seconds=time.monotonic()-begin,
+          outputs={n:dict(bytes=(attempt/n).stat().st_size,sha256=digest(attempt/n)) for n in PRODUCTS}))
+
+
+def history_dir(root,job):
+    return root/'histories'/job['system_id']/job['replica']
+
+
+def completed(parent,job,verify=True):
+    need(parent.resolve()==parent,'redirected history directory')
+    for attempt in sorted(parent.glob('attempt-*'),reverse=True):
+        marker=attempt/'complete.json'
+        if attempt.is_symlink() or marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            record=read_json(marker)
+            if (record['history']==job and set(record['outputs'])==set(PRODUCTS) and
+                all((attempt/n).is_file() and not (attempt/n).is_symlink() and
+                    (attempt/n).stat().st_size==v['bytes'] and
+                    (not verify or digest(attempt/n)==v['sha256'])
+                    for n,v in record['outputs'].items())):
+                return attempt,record
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+    return None
+
+
+def execute(root,inputs,config):
+    root.mkdir(exist_ok=True)
+    guard=root/'.run.lock'
+    need(not guard.is_symlink(),'redirected run lock')
+    with guard.open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        batch_manifest(root,config)
+        valid={}
+        with tempfile.TemporaryDirectory(prefix='kg-r6-cpu-') as name:
+            work=Path(name)
+            reader,scanner=work/'reader',work/'scanner'
+            flags=['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++']
+            for row,job in inputs:
+                parent=history_dir(root,job)
+                result=completed(parent,job)
+                if result is None:
+                    if not reader.exists():
+                        subprocess.run([*flags,str(READER),'-o',str(reader)],check=True)
+                        subprocess.run([*flags,'-I',str(HERE.parent/'bond_network_rheology'),
+                                        str(HERE/'SCAN_R6.txt'),'-o',str(scanner),'-lz'],check=True)
+                    print(f"{len(valid)}/{len(inputs)} complete | {job['system_id']}/{job['replica']}",
+                          flush=True)
+                    measure(row,job,fresh_attempt(parent),reader,scanner)
+                    result=completed(parent,job)
+                    need(result is not None,'history completion failed readback')
+                    label=f"{result[1]['seconds']:.1f} s"
+                else:
+                    label='authenticated reuse'
+                valid[job['history_sha256']]=result
+                print(f"{len(valid)}/{len(inputs)} complete | {job['system_id']}/{job['replica']} {label}",
+                      flush=True)
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root,config,valid,references())
+        print(f'PASS results at {root}/results',flush=True)
+
+
+def status(root):
+    path=root/'run_manifest.json'
+    if not path.is_file():
+        print(f'No execution manifest at {root}')
+        return
+    config=read_json(path)['configuration']
+    done=0
+    for job in config['inputs']:
+        result=completed(history_dir(root,job),job,False)
+        done+=bool(result)
+        print(f"{job['system_id']}/{job['replica']} {'receipt present' if result else 'pending or incomplete'}")
+    print(f"{done}/{len(config['inputs'])} receipt markers. Results "
+          f"{'present' if (root/'results').is_dir() else 'pending'}.")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    modes=parser.add_mutually_exclusive_group(required=True)
+    for key in ('check','smoke','execute','status'):
+        modes.add_argument('--'+key,action='store_true')
+    parser.add_argument('--output',type=Path)
+    args=parser.parse_args()
+    need(not (args.smoke and args.output),'smoke uses its dedicated directory')
+    root=(args.output or (SMOKE if args.smoke else OUT)).absolute()
+    need(root.parent==DYNAMICS and root.resolve()==root and root.name.startswith('walking_hopping_v')
+         and (not args.execute or not root.name.endswith('_smoke')),'use a new canonical R6 output')
+    if args.status:
+        status(root)
+        return
+    need(shutil.which('g++') and os.access(DYNAMICS,os.W_OK|os.X_OK)
+         and (not root.exists() or (root.is_dir() and os.access(root,os.W_OK|os.X_OK))),
+         'g++ and writable canonical output are required')
+    inputs,config=preflight(args.smoke)
+    print(f"{len(inputs)} histories, {sum(j['associating'] for _,j in inputs)} associating. "
+          f"One CPU history at a time. Output {root}",flush=True)
+    if (root/'run_manifest.json').exists():
+        need(read_json(root/'run_manifest.json')['configuration']==config,
+             'analysis configuration differs. Choose a new --output directory')
+    if args.check:
+        with tempfile.TemporaryDirectory(prefix='kg-r6-zlib-') as name:
+            result=subprocess.run(['g++','-x','c++','-','-lz','-o',str(Path(name)/'probe')],
+                                  input='#include <zlib.h>\nint main(){return zlibVersion()==nullptr;}\n',
+                                  text=True,capture_output=True)
+            need(result.returncode==0,'g++ with zlib headers and library required: '+result.stderr)
+        print('PASS lightweight preflight')
+    else:
+        execute(root,inputs,config)
+
+
+if __name__=='__main__':
+    main()

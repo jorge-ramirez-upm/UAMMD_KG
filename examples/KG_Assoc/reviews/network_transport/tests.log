@@ -1,0 +1,9 @@
+test_completion_and_restart (__main__.Test) ... ok
+test_ordered_pairs_walk_hop_and_conditional_motion (__main__.Test) ... ok
+test_real_smoke_and_all_figures (__main__.Test) ... ok
+test_residence_with_right_censor_and_intervals (__main__.Test) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 8.501s
+
+OK

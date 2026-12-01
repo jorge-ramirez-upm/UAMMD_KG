@@ -1,0 +1,223 @@
+"""Summarize per-history transport and generate a measured-results report."""
+import csv
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
+import runpy
+import statistics
+import tempfile
+
+
+HERE=Path(__file__).resolve().parent
+A=runpy.run_path(str(HERE/'R6.txt'))
+save,table,need,digest=(A[k] for k in ('save','table','need','digest'))
+EVENTS=('walk_rate','detach_rate','reattach_rate','attached_fraction','detached_fraction',
+        'neighbors_mean','intra_mean','inter_mean','active_mean','old_return_fraction',
+        'different_neighbor_fraction','attached_edit_fraction','same_tick_fraction',
+        'median_detached_tau','median_walk_wait_tau','mean_neighbors_at_walk','detachments_ge100',
+        'detachments_ge200','resolved_interior100','resolved_interior200','mixed_interval_fraction',
+        'mixed_walk_detach_fraction','mixed_detach_fraction','mixed_unpaired_edit_fraction')
+CATEGORIES=A['CATEGORIES']
+CENTER='F04_N010_RP080'
+
+
+def frac(n,d):
+    return n/d if d else ''
+
+
+def stats(values):
+    if '' in values:
+        return '', '', ''
+    mean=statistics.mean(values)
+    if len(values)!=3:
+        return mean,'',''
+    half=4.30265272975*statistics.stdev(values)/math.sqrt(3)
+    return mean,mean-half,mean+half
+
+
+def weighted_median(values):
+    count=sum(values.values())
+    cursor=0
+    for time,n in sorted(values.items()):
+        cursor+=n
+        if 2*cursor>=count:
+            return time
+    return ''
+
+
+def survival(completed,censored):
+    risk=sum(completed.values())+sum(censored.values())
+    s=1.
+    result=[]
+    for t in sorted(set(completed)|set(censored)):
+        d,c=completed[t],censored[t]
+        s*=1-d/risk
+        result.append(dict(time=t,survival=s,at_risk=risk,ends=d,censored=c))
+        risk-=d+c
+    return result
+
+
+def event_record(job,e,d,hist):
+    per_star=1e6*job['stars']
+    mob={(r['category'],r['frame']):r for r in d}
+    total=job['stars']*9999
+    km=survival(hist['completed'],hist['censored'])
+    median=next((r['time'] for r in km if r['survival']<=.5),'')
+    fields=dict(walk_rate=e['walking']/per_star,detach_rate=e['detachment']/per_star,
+                reattach_rate=e['reattach']/per_star,attached_fraction=e['attached_time']/per_star,
+                detached_fraction=1-e['attached_time']/per_star,neighbors_mean=e['neighbors_time']/per_star,
+                intra_mean=e['intra_time']/per_star,inter_mean=e['inter_time']/per_star,
+                active_mean=(e['intra_time']+e['inter_time'])/per_star,
+                old_return_fraction=frac(e['old_neighbor'],e['reattach']),
+                different_neighbor_fraction=frac(e['new_neighbor'],e['reattach']),
+                attached_edit_fraction=frac(e['additions_connected']+e['losses_connected'],e['added']+e['lost']),
+                same_tick_fraction=frac(e['same_tick'],e['reattach']),
+                median_detached_tau=median,median_walk_wait_tau=weighted_median(hist['waiting']),
+                mean_neighbors_at_walk=frac(sum(k*v for k,v in hist['neighbors_at_walk'].items()),e['walking']),
+                detachments_ge100=e['duration100'],detachments_ge200=e['duration200'],
+                resolved_interior100=int(mob['hop_interior_100','lab']['count']),
+                resolved_interior200=int(mob['hop_interior_200','lab']['count']),
+                mixed_interval_fraction=int(mob['mixed','lab']['count'])/total,
+                **{k+'_fraction':e[k]/total for k in ('mixed_walk_detach','mixed_detach','mixed_unpaired_edit')})
+    return dict(**{k:job[k] for k in ('system_id','replica','associating')},**e,**fields),km
+
+
+def system_rows(events,reference):
+    groups=defaultdict(list)
+    for row in events:
+        groups[row['system_id']].append(row)
+    result=[]
+    for sid,rows in sorted(groups.items()):
+        group=dict(system_id=sid,histories=len(rows),associating=rows[0]['associating'])
+        for key in EVENTS:
+            mean,lo,hi=stats([r[key] for r in rows]) if rows[0]['associating'] else ('','','')
+            group.update({key:mean,key+'_ci_low':lo,key+'_ci_high':hi})
+        result.append(dict(**group,**reference[sid]))
+    return result
+
+
+def reference_table(paths):
+    old={key:{r['system_id']:r for r in table(paths[key])} for key in
+         ('r3','partner','transport','viscosity')}
+    crossing=defaultdict(dict)
+    for row in table(paths['scattering']):
+        if row['q'] in ('0.333','0.68','1.0'):
+            crossing[row['system_id']][row['frame'],row['q']]=row
+    output={}
+    for sid in old['transport']:
+        fields={}
+        for frame in ('lab','com_subtracted'):
+            for q in ('0.333','0.68','1.0'):
+                record=crossing[sid].get((frame,q),{})
+                fields[f'Fs_{frame}_{q}']=record.get('crossing_mean_curve','')
+                fields[f'Fs_{frame}_{q}_status']=record.get('status','')
+        output[sid]=dict(continuous_tau=old['r3'].get(sid,{}).get('lifetime_1e',''),
+                         partner_tau=old['partner'].get(sid,{}).get('renormalized_1e',''),
+                         stress_tau=old['r3'].get(sid,{}).get('stress_crossing_mean_curve',''),
+                         viscosity=old['viscosity'][sid]['eta'],
+                         viscosity_reliability=old['viscosity'][sid]['reliability'],
+                         D=old['transport'][sid]['D_mean'],
+                         mobility_400000=old['transport'][sid]['Deff_mean_400000'],**fields)
+    return output
+
+
+def report(rows,mode):
+    chosen=[r for r in rows if r['system_id'].startswith(CENTER)]
+    output=['# Walking and hopping in the transient star network','']
+    if mode=='smoke':
+        output.extend(['**Two-history software check.** The entries below describe individual histories.', ''])
+    else:
+        output.extend([
+            'Laboratory and relative displacements are conditional on measured connectivity histories.',
+            'The signs and sums of adjacent-increment cross terms are retained.',
+            'Conditional mobilities use the saved COM observations and carry no additive diffusion interpretation.', ''])
+    output.extend([
+        '| Condition | Walk rate | Detachment rate | Attached fraction | Mixed COM intervals | Median detached time |',
+        '|---|---:|---:|---:|---:|---:|'])
+    fmt=lambda v: f'{float(v):.4g}' if v!='' else '—'
+    for row in chosen:
+        keys=('walk_rate','detach_rate','attached_fraction','mixed_interval_fraction','median_detached_tau')
+        output.append('| '+' | '.join([row['system_id'],*(fmt(row[k]) for k in keys)])+' |')
+    output.extend([
+        '', 'Rates are per star per τ. Median detachment uses observed onsets and right-censored tails.',
+        'Walking is a confirmed neighbor replacement within one uninterrupted ordered attachment.',
+        'The detached interior displacement uses two or more strictly interior COM observations.',
+        'Events spanning chemistry sweeps can occur on a shorter timescale than the 100 τ COM grid.',
+        'Such events contribute to the chemical statistics and may leave the corresponding displacement mixed.',
+        '', '## Comparison with self scattering and transport', '',
+        '| Condition | Walk wait [τ] | Continuous bond [τ] | Partner persistence [τ] | Stress threshold [τ] | Lab Fs time at q=0.333 [τ] | COM-subtracted Fs time at q=0.68 [τ] |',
+        '|---|---:|---:|---:|---:|---:|---:|'])
+    for row in chosen:
+        keys=('median_walk_wait_tau','continuous_tau','partner_tau','stress_tau','Fs_lab_0.333','Fs_com_subtracted_0.68')
+        output.append('| '+' | '.join([row['system_id'],*(fmt(row[k]) for k in keys)])+' |')
+    output.extend([
+        '', 'The joined table includes viscosity, resolved R4 diffusion, finite-lag mobility and the R5b crossings at q=0.333, 0.68 and 1.0.',
+        'Figure time markers compare event times to the mean-curve R5b log slope. Similar times do not establish mechanistic attribution.',
+        'R2 tail uncertainty, N=40 slow modes, timestep and historical E1 limits, and the Ea10 preparation qualification carry through.',
+        '', '[System overview](system_summary.csv) · [Displacement statistics](displacement_statistics.csv)',
+        '· [Adjacent increments](cross_correlations.csv) · [Figures](figures)'])
+    return '\n'.join(output)+'\n'
+
+
+def publish(root,config,valid,paths):
+    bindings={h:{p:v['sha256'] for p,v in rec['outputs'].items()} for h,(_,rec) in valid.items()}
+    final=root/'results'
+    if final.exists() or final.is_symlink():
+        marker=final/'complete.json'
+        need(not final.is_symlink() and marker.is_file() and not marker.is_symlink(),
+             'preserve existing results separately before rebuilding')
+        receipt=json.loads(marker.read_text())
+        need(receipt['histories']==bindings and all((final/p).is_file()
+             and digest(final/p)==expected for p,expected in receipt['tables'].items())
+             and all((final/p).is_file() for p in receipt['figures']),
+             'published results differ. Preserve them under a fresh name, then resume')
+        return
+    need({k:digest(p) for k,p in paths.items()}==config['reference_hashes'],
+         'joined results changed during the analysis')
+    events,dynamics,cross,histograms,waiting,detachments=[],[],[],[],[],[]
+    for job in config['inputs']:
+        attempt,_=valid[job['history_sha256']]
+        e=json.loads((attempt/'metrics.json').read_text())
+        d=table(attempt/'mobility.csv')
+        hist=defaultdict(Counter)
+        key={k:job[k] for k in ('system_id','replica')}
+        for row in table(attempt/'detachment_times.csv'):
+            hist[row['kind']][int(row['value'])]=int(row['count'])
+            waiting.append(dict(**key,**row))
+        event,km=event_record(job,e,d,hist)
+        events.append(event)
+        detachments.extend(dict(**key,**row) for row in km)
+        for row in d:
+            n=int(row['count'])
+            dynamics.append(dict(**key,**row,mean_sq=frac(float(row['sum_sq']),n)))
+        for row in table(attempt/'cross.csv'):
+            cross.append(dict(**key,**row,mean_dot=frac(float(row['sum_dot']),int(row['count']))))
+        histograms.extend(dict(**key,**row) for row in table(attempt/'histograms.csv'))
+    mobility_groups=defaultdict(list)
+    for row in dynamics:
+        mobility_groups[row['system_id'],row['category'],row['frame']].append(row)
+    mobility_means=[]
+    for (sid,category,frame),group in sorted(mobility_groups.items()):
+        mean,lo,hi=stats([r['mean_sq'] for r in group])
+        mobility_means.append(dict(system_id=sid,category=category,frame=frame,MSD=mean,
+             ci_low=lo,ci_high=hi,histories_with_samples=sum(bool(int(r['count'])) for r in group)))
+    pending=Path(tempfile.mkdtemp(prefix='results-pending-',dir=root))
+    systems=system_rows(events,reference_table(paths))
+    fmt=[('event_statistics',events),('displacement_statistics',dynamics),('cross_correlations',cross),
+         ('displacement_histograms',histograms),('event_histograms',waiting),('detachment_survival',detachments),
+         ('system_summary',systems),('system_mobility',mobility_means)]
+    for name,rows in fmt:
+        if rows:
+            save(pending/f'{name}.csv',rows)
+        else:
+            (pending/f'{name}.csv').write_text('system_id,replica,time,survival,at_risk,ends,censored\n')
+    q={'0.333','0.68','1.0'}
+    center={r['system_id'] for r in systems if r['system_id'].startswith(CENTER)}
+    shape=[r for r in table(paths['decay']) if r['system_id'] in center and r['q'] in q]
+    save(pending/'scattering_local_decay.csv',shape)
+    (pending/'report.md').write_text(report(systems,config['mode']))
+    figs=runpy.run_path(str(HERE/'FIGURES.txt'))['build'](pending,systems)
+    (pending/'complete.json').write_text(json.dumps(dict(histories=bindings,
+        tables={p.name:digest(p) for p in pending.glob('*.csv')},figures=figs),indent=2)+'\n')
+    pending.rename(final)

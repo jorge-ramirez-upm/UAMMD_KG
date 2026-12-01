@@ -1,0 +1,476 @@
+// CPU streaming neighborhood reconstruction and COM displacement reduction.
+#define main r3_scanner_main
+#include "SCAN.txt"
+#undef main
+#include <cmath>
+#include <map>
+#include <zlib.h>
+
+using Vec = std::array<double, 3>;
+using Histogram = std::map<int, long long>;
+using Count = long long;
+constexpr int categories = 5;
+constexpr int references = 3;
+constexpr std::array<const char*, categories> names{
+    "connected_unchanged", "walking", "detached", "mixed", "control"};
+constexpr std::array<const char*, references> frame_names{"lab", "com_subtracted", "local"};
+
+Vec difference(const Vec& a, const Vec& b) {
+  return {a[0]-b[0], a[1]-b[1], a[2]-b[2]};
+}
+
+double dot(const Vec& a, const Vec& b) {
+  return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+}
+
+struct Mobility {
+  Count count = 0;
+  double square = 0;
+  Vec sum{};
+  Histogram magnitude, signed_components;
+
+  void add(const Vec& displacement) {
+    ++count;
+    const double r2 = dot(displacement, displacement);
+    square += r2;
+    const double r = std::sqrt(r2);
+    ++magnitude[r > 0 ? static_cast<int>(std::floor(8*std::log2(r))) : -9999];
+    for (int axis = 0; axis < 3; ++axis) {
+      sum[axis] += displacement[axis];
+      ++signed_components[static_cast<int>(std::floor(displacement[axis]*10))];
+    }
+  }
+
+  void write(const char* category, const char* frame) const {
+    std::printf("D,%s,%s,%lld,%.17g,%.17g,%.17g,%.17g\n", category, frame, count, square,
+                sum[0], sum[1], sum[2]);
+    for (auto [bin,n] : magnitude) {
+      std::printf("H,%s,%s,magnitude,%d,%lld\n", category, frame, bin, n);
+    }
+    for (auto [bin,n] : signed_components) {
+      std::printf("H,%s,%s,signed_component,%d,%lld\n", category, frame, bin, n);
+    }
+  }
+};
+
+struct Star {
+  std::map<int,int> neighbors;
+  std::vector<int> reference, start_neighbors;
+  int intra = 0;
+  int inter = 0;
+  int last_tick = 0;
+  int last_walk = -1;
+  int detached_at = -1;
+  int previous_neighbor = 0;
+  bool loop_initial = false;
+  bool loop_during = false;
+  int changes = 0;
+  int walks = 0;
+  bool detached_touched = false;
+  int previous_category = -1;
+  std::array<Vec,references> previous_displacement{};
+  bool previous_local = false;
+};
+
+struct Events {
+  Count added=0, lost=0, multiplicity=0, walking=0, full_replacement=0;
+  Count additions_connected=0, losses_connected=0, added_previously_seen=0;
+  Count detachment=0, reattach=0, same_tick=0, old_neighbor=0, new_neighbor=0, last_neighbor=0;
+  Count initial_attachment=0, initially_detached=0, initial_left_at_end=0;
+  Count censored=0, duration100=0, duration200=0, loops_at_detachment=0;
+  Count mixed_walk_detach=0, mixed_detach=0, mixed_unpaired_edit=0, multiple_walks=0;
+  long long attached_time=0, neighbors_time=0, intra_time=0, inter_time=0;
+};
+
+struct Scanner {
+  int n, stride, snapshots;
+  bool control;
+  const std::vector<Vec>& coords;
+  std::vector<Vec> means;
+  std::vector<Star> stars;
+  std::vector<unsigned char> encountered;
+  std::array<std::array<Mobility,references>, categories> mobility{};
+  std::array<std::array<Mobility,2>,2> hop_mobility{};
+  std::array<std::array<std::array<Count,categories>,categories>,references> cross_count{};
+  std::array<std::array<std::array<double,categories>,categories>,references> cross{};
+  Histogram completed_duration, censored_duration, wait, neighbors_at_walk;
+  Events stats{};
+  gzFile episodes;
+
+  Scanner(int count, int cadence, int frames, bool is_control,
+          const std::vector<Vec>& input, gzFile records)
+      : n(count), stride(cadence), snapshots(frames),
+        control(is_control), coords(input), means(frames), stars(n+1),
+        encountered((n+1)*(n+1)), episodes(records) {
+    for (int k=0; k<snapshots; ++k) {
+      for (int a=1; a<=n; ++a) {
+        for (int axis=0; axis<3; ++axis) {
+          means[k][axis] += position(k,a)[axis]/n;
+        }
+      }
+    }
+  }
+
+  const Vec& position(int frame, int a) const {
+    return coords[static_cast<std::size_t>(frame)*n+a-1];
+  }
+
+  void expose(Star& s, int tick) {
+    const auto dt=static_cast<long long>(tick-s.last_tick);
+    stats.attached_time += s.neighbors.empty() ? 0 : dt;
+    stats.neighbors_time += dt*s.neighbors.size();
+    stats.intra_time += dt*s.intra;
+    stats.inter_time += dt*s.inter;
+    s.last_tick=tick;
+  }
+
+  static std::vector<int> identities(const Star& s) {
+    std::vector<int> result;
+    for (const auto& entry : s.neighbors) {
+      result.push_back(entry.first);
+    }
+    return result;
+  }
+
+  void finish_hop(int a, int b, int tick, bool old) {
+    Star& s=stars[a];
+    if (s.detached_at<0) {
+      ++stats.initial_attachment;
+      return;
+    }
+    const int duration=tick-s.detached_at;
+    ++stats.reattach;
+    ++completed_duration[duration];
+    stats.same_tick += duration==0;
+    stats.old_neighbor += old;
+    stats.new_neighbor += !old;
+    stats.last_neighbor += s.previous_neighbor==b;
+    stats.duration100 += duration>=100;
+    stats.duration200 += duration>=200;
+    // Frame indexes start at the first saved point, at one cadence.
+    const int first=s.detached_at/stride;
+    const int last=(tick-1)/stride-1;
+    const bool resolved=duration>=100 && last>first && first>=0 && last<snapshots;
+    check(gzprintf(episodes,"%d,%d,%d,%d,0,%d,%d,1,1,%d,%d,%d,%d,%d",
+                   a,s.detached_at,tick,duration,s.previous_neighbor,b,int(old),
+                   int(s.loop_initial),int(s.loop_during),resolved ? (first+1)*stride : -1,
+                   resolved ? (last+1)*stride : -1)>0,"detachment output failed");
+    if (resolved) {
+      const auto dx=difference(position(last,a),position(first,a));
+      const auto global=difference(dx,difference(means[last],means[first]));
+      check(gzprintf(episodes,",%.17g,%.17g,%.17g,%.17g,%.17g,%.17g\n",
+                     dx[0],dx[1],dx[2],global[0],global[1],global[2])>0,
+            "detachment displacement output failed");
+      hop_mobility[0][0].add(dx);
+      hop_mobility[0][1].add(global);
+      if (duration>=200) {
+        hop_mobility[1][0].add(dx);
+        hop_mobility[1][1].add(global);
+      }
+    } else {
+      check(gzputs(episodes,",,,,,,\n")>0,"detachment terminator failed");
+    }
+    s.detached_at=-1;
+  }
+
+  void update(int a, int b, bool make, int tick, bool initial=false) {
+    auto& s=stars[a];
+    if (!initial) {
+      expose(s,tick);
+    }
+    if (a==b) {
+      s.intra += make ? 1 : -1;
+      check(s.intra>=0,"negative intrastar valence");
+      if (s.neighbors.empty() && s.intra>0) {
+        s.loop_during=true;
+      }
+      return;
+    }
+    const bool was_attached=!s.neighbors.empty();
+    int& count=s.neighbors[b];
+    const int previous=count;
+    count += make ? 1 : -1;
+    s.inter += make ? 1 : -1;
+    check(count>=0 && s.inter>=0,"invalid network multiplicity");
+    const bool changed=(previous==0 || count==0);
+    if (!count) {
+      s.neighbors.erase(b);
+    }
+    const bool attached=!s.neighbors.empty();
+    unsigned char& seen=encountered[a*(n+1)+b];
+    const bool old=seen;
+    if (make) {
+      seen=1;
+    }
+    if (initial) {
+      return;
+    }
+    if (!changed) {
+      ++stats.multiplicity;
+      return;
+    }
+    ++s.changes;
+    if (make) {
+      ++stats.added;
+      stats.added_previously_seen += old;
+      stats.additions_connected += was_attached;
+    } else {
+      ++stats.lost;
+      stats.losses_connected += attached;
+    }
+    if (!attached) {
+      ++stats.detachment;
+      s.detached_at=tick;
+      s.previous_neighbor=b;
+      s.loop_initial=s.loop_during=s.intra>0;
+      stats.loops_at_detachment += s.loop_initial;
+      s.detached_touched=true;
+      s.reference.clear();
+    } else if (!was_attached) {
+      finish_hop(a,b,tick,old);
+      s.detached_touched=true;
+      s.reference=identities(s);
+    } else {
+      const auto retained=std::count_if(s.reference.begin(),s.reference.end(),
+                                       [&](int neighbor){return s.neighbors.count(neighbor);});
+      if (retained < static_cast<long>(s.reference.size()) &&
+          retained < static_cast<long>(s.neighbors.size())) {
+        ++stats.walking;
+        ++s.walks;
+        ++neighbors_at_walk[static_cast<int>(s.neighbors.size())];
+        stats.full_replacement += retained==0;
+        if (s.last_walk>=0) {
+          ++wait[tick-s.last_walk];
+        }
+        s.last_walk=tick;
+        s.reference=identities(s);
+      }
+    }
+  }
+
+  void begin() {
+    for (int a=1; a<=n; ++a) {
+      stars[a].reference=identities(stars[a]);
+      stats.initially_detached += stars[a].neighbors.empty();
+    }
+  }
+
+  void snapshot(int frame) {
+    for (int a=1; a<=n; ++a) {
+      Star& s=stars[a];
+      if (frame>0) {
+        const bool start_attached=!s.start_neighbors.empty();
+        const bool end_attached=!s.neighbors.empty();
+        int bucket=3;
+        if (control) {
+          bucket=4;
+        } else if (!s.detached_touched && start_attached && end_attached) {
+          bucket=s.changes==0 ? 0 : s.walks>0 ? 1 : 3;
+        } else if (!s.detached_touched && !start_attached && !end_attached) {
+          bucket=2;
+        }
+        stats.multiple_walks+=s.walks>1;
+        if (bucket==3) {
+          if (s.detached_touched && s.walks>0) {
+            ++stats.mixed_walk_detach;
+          } else if (s.detached_touched) {
+            ++stats.mixed_detach;
+          } else {
+            ++stats.mixed_unpaired_edit;
+          }
+        }
+        std::array<Vec,references> dx{};
+        dx[0]=difference(position(frame,a),position(frame-1,a));
+        dx[1]=difference(dx[0],difference(means[frame],means[frame-1]));
+        if (start_attached) {
+          Vec ref{};
+          for (int b : s.start_neighbors) {
+            auto delta=difference(position(frame,b),position(frame-1,b));
+            for (int axis=0; axis<3; ++axis) {
+              ref[axis]+=delta[axis]/s.start_neighbors.size();
+            }
+          }
+          dx[2]=difference(dx[0],ref);
+        }
+        for (int f=0; f<references; ++f) {
+          if (f==2 && !start_attached) {
+            continue;
+          }
+          mobility[bucket][f].add(dx[f]);
+          if (s.previous_category>=0 && (f!=2 || s.previous_local)) {
+            ++cross_count[f][s.previous_category][bucket];
+            cross[f][s.previous_category][bucket]+=dot(s.previous_displacement[f],dx[f]);
+          }
+        }
+        s.previous_category=bucket;
+        s.previous_displacement=dx;
+        s.previous_local=start_attached;
+      }
+      s.start_neighbors=identities(s);
+      s.detached_touched=false;
+      s.changes=s.walks=0;
+    }
+  }
+
+  void complete(int makes,int breaks,int end) {
+    for (int a=1; a<=n; ++a) {
+      Star& s=stars[a];
+      expose(s,end);
+      if (s.neighbors.empty() && s.detached_at>=0) {
+        ++stats.censored;
+        ++censored_duration[end-s.detached_at];
+        check(gzprintf(episodes,"%d,%d,-1,%d,1,%d,0,1,0,0,%d,%d,-1,-1,,,,,,\n",
+                       a,s.detached_at,end-s.detached_at,s.previous_neighbor,
+                       int(s.loop_initial),int(s.loop_during))>0,"censor output failed");
+      } else if (s.neighbors.empty() && s.detached_at<0 && s.last_walk<0) {
+        ++stats.initial_left_at_end;
+      }
+    }
+    check(stats.detachment==stats.reattach+stats.censored,"detachment accounting differs");
+    auto emit=[](const char* name,long long value){std::printf("E,%s,%lld\n",name,value);};
+    emit("creations",makes);
+    emit("breaks",breaks);
+#define METRIC(key) emit(#key,stats.key)
+    METRIC(added); METRIC(lost); METRIC(multiplicity); METRIC(walking); METRIC(full_replacement);
+    METRIC(additions_connected); METRIC(losses_connected); METRIC(added_previously_seen);
+    METRIC(detachment); METRIC(reattach); METRIC(same_tick); METRIC(old_neighbor);
+    METRIC(new_neighbor); METRIC(last_neighbor); METRIC(initial_attachment);
+    METRIC(initially_detached); METRIC(initial_left_at_end); METRIC(censored); METRIC(duration100);
+    METRIC(duration200); METRIC(loops_at_detachment); METRIC(attached_time); METRIC(neighbors_time);
+    METRIC(intra_time); METRIC(inter_time); METRIC(mixed_walk_detach);
+    METRIC(mixed_detach); METRIC(mixed_unpaired_edit); METRIC(multiple_walks);
+#undef METRIC
+    for (auto [t,n] : completed_duration) {
+      std::printf("T,completed,%d,%lld\n",t,n);
+    }
+    for (auto [t,n] : censored_duration) {
+      std::printf("T,censored,%d,%lld\n",t,n);
+    }
+    for (auto [t,n] : wait) {
+      std::printf("T,waiting,%d,%lld\n",t,n);
+    }
+    for (auto [t,n] : neighbors_at_walk) {
+      std::printf("T,neighbors_at_walk,%d,%lld\n",t,n);
+    }
+    for (int c=0; c<categories; ++c) {
+      for (int f=0; f<references; ++f) {
+        mobility[c][f].write(names[c],frame_names[f]);
+        for (int b=0; b<categories; ++b) {
+          std::printf("X,%s,%s,%s,%lld,%.17g\n",frame_names[f],names[c],names[b],
+                      cross_count[f][c][b],cross[f][c][b]);
+        }
+      }
+    }
+    for (int i=0; i<2; ++i) {
+      for (int f=0; f<2; ++f) {
+        hop_mobility[i][f].write(i==0 ? "hop_interior_100" : "hop_interior_200",frame_names[f]);
+      }
+    }
+  }
+};
+
+int main(int argc, char** argv) try {
+  check(argc==7,"usage: scanner map events topology final COM detachments.csv.gz");
+  std::ifstream mapping(argv[1]);
+  int start, end, atom_max, stars, stickers, initial, stride, control;
+  check(bool(mapping >> start >> end >> atom_max >> stars >> stickers >> initial >> stride >> control)
+        && end>start && stride>0 && stars>0 && start%100==0 && end%100==0 &&
+        (end-start)%(100*stride)==0,"invalid history map");
+  const int snapshots=(end-start)/(100*stride);
+  const int duration=(end-start)/100;
+  static_assert(sizeof(Vec)==3*sizeof(double));
+  std::vector<Vec> positions(static_cast<std::size_t>(snapshots)*stars);
+  std::ifstream coordinates(argv[5],std::ios::binary);
+  coordinates.read(reinterpret_cast<char*>(positions.data()),positions.size()*sizeof(Vec));
+  check(coordinates.good() && coordinates.peek()==EOF,"COM binary size differs");
+  gzFile episodes=gzopen(argv[6],"wb1");
+  check(episodes,"cannot open episode output");
+  check(gzputs(episodes,
+        "star,detach_tau,reattach_tau,duration,right_censored,last_neighbor,first_neighbor,"
+        "previous_count,new_count,previously_seen,loop_at_detachment,loop_during_detachment,"
+        "first_com_tau,last_com_tau,lab_dx,lab_dy,lab_dz,com_subtracted_dx,com_subtracted_dy,"
+        "com_subtracted_dz\n")>0,
+        "could not write episode header");
+  Scanner scan(stars,stride,snapshots,control!=0,positions,episodes);
+  std::vector<int> molecule(atom_max+1), partner(atom_max+1), seen(atom_max+1);
+  for (int i=0; i<stickers; ++i) {
+    int a, mol;
+    check(bool(mapping >> a >> mol) && a>0 && a<=atom_max && !molecule[a] &&
+          mol>0 && mol<=stars,"invalid sticker map");
+    molecule[a]=mol;
+  }
+  auto match=[&](Pair p) {
+    check(p.a>0 && p.a<p.b && p.b<=atom_max && p.mol_a==molecule[p.a] &&
+          p.mol_b==molecule[p.b] && p.mol_a>0 && p.mol_b>0,"invalid sticker pair");
+  };
+  auto apply=[&](int a,int b,bool make,int tick,bool seed) {
+    if (make) {
+      check(!partner[a] && !partner[b],"creation violates valence one");
+      partner[a]=b;
+      partner[b]=a;
+    } else {
+      check(partner[a]==b && partner[b]==a,"break of absent bond");
+      partner[a]=partner[b]=0;
+    }
+    const int first=molecule[a], second=molecule[b];
+    scan.update(first,second,make,tick,seed);
+    if (first!=second) {
+      scan.update(second,first,make,tick,seed);
+    }
+  };
+  for (int i=0; i<initial; ++i) {
+    int a,b;
+    check(bool(mapping>>a>>b) && a>0 && a<b && b<=atom_max && molecule[a] && molecule[b],
+          "invalid initial pair");
+    apply(a,b,true,0,true);
+  }
+  scan.begin();
+  File events(argv[2]), topology(argv[3]), final(argv[4]);
+  auto event=next_event(events);
+  int previous=start, makes=0, breaks=0, frame=0;
+  while (char* cursor=topology.next()) {
+    check(std::string(cursor,6)=="FRAME ","missing topology frame");
+    cursor+=6;
+    const int at=integer(cursor);
+    skip_time(cursor);
+    const int pairs=integer(cursor);
+    check(frame<snapshots && at==start+(frame+1)*stride*100,"wrong topology cadence");
+    while (event.type && event.step<=at) {
+      check(event.step>start && event.step>=previous && event.step%100==0,
+            "invalid event order");
+      previous=event.step;
+      const auto p=event.pair;
+      match(p);
+      const bool make=event.type=='C';
+      makes+=make;
+      breaks+=!make;
+      apply(p.a,p.b,make,(event.step-start)/100,false);
+      event=next_event(events);
+    }
+    check(pairs==initial+makes-breaks,"topology bond count differs");
+    for (int i=0; i<pairs; ++i) {
+      cursor=topology.next();
+      check(cursor,"truncated topology");
+      auto p=read_pair(cursor);
+      match(p);
+      check(partner[p.a]==p.b && seen[p.a]!=frame+1,"topology pair differs");
+      seen[p.a]=frame+1;
+    }
+    scan.snapshot(frame++);
+  }
+  check(frame==snapshots && !event.type,"missing topology frames or extra events");
+  int final_count=0;
+  while (char* cursor=final.next()) {
+    auto p=read_pair(cursor);
+    match(p);
+    check(partner[p.a]==p.b && seen[p.a]!=-1,"final pair differs");
+    seen[p.a]=-1;
+    ++final_count;
+  }
+  check(final_count==initial+makes-breaks,"final bond count differs");
+  scan.complete(makes,breaks,duration);
+  check(gzclose(episodes)==Z_OK,"episode output did not close cleanly");
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

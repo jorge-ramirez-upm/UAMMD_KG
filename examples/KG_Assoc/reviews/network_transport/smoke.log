@@ -1,0 +1,8 @@
+2 histories, 1 associating. One CPU history at a time. Output /home/jramirez/UAMMD_KG/data/analysis/dynamics/walking_hopping_v1_smoke
+0/2 complete | F04_N010_RP080_EE08_EA10/r001
+  ordered events, topology and COM intervals for F04_N010_RP080_EE08_EA10/r001
+1/2 complete | F04_N010_RP080_EE08_EA10/r001 9.0 s
+1/2 complete | F04_N010_RP080_NONASSOC/r001
+  ordered events, topology and COM intervals for F04_N010_RP080_NONASSOC/r001
+2/2 complete | F04_N010_RP080_NONASSOC/r001 5.6 s
+PASS results at /home/jramirez/UAMMD_KG/data/analysis/dynamics/walking_hopping_v1_smoke/results

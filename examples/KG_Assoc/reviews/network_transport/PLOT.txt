@@ -1,0 +1,173 @@
+"""Matplotlib plots from the saved R6 history and ensemble tables."""
+from collections import defaultdict
+import csv
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def num(value):
+    return float(value) if value!='' else np.nan
+
+
+def marks(ax,cfg,x,rows,key,label,i):
+    v=np.array([num(r[key]) for r in rows])
+    color=cfg['COLORS'][i]
+    ax.plot(x,np.where(v>0,v,np.nan),marker='o',label=label,color=color,lw=cfg['LINE_WIDTH'])
+    lo,hi=(np.array([num(r[key+s]) for r in rows]) for s in ('_ci_low','_ci_high'))
+    mask=(lo>0)&np.isfinite(hi)
+    ax.vlines(np.array(x)[mask],lo[mask],hi[mask],color=color,alpha=.6)
+
+
+def rate(ax,systems,cfg,parameter):
+    entries=cfg[parameter.upper()]
+    if entries:
+        rows=[systems[sid] for sid,_ in entries]
+        x=[v for _,v in entries]
+        for i,(key,label) in enumerate((('walk_rate','Walking replacement'),('detach_rate','Detachment'),
+                                       ('reattach_rate','Reattachment'))):
+            marks(ax,cfg,x,rows,key,label,i)
+        ax.set(yscale='log',xticks=x,xlabel=parameter+' [ε]',ylabel='Rate per star per τ')
+    else:
+        ax.text(.5,.5,'This series is outside the two-history smoke',ha='center',transform=ax.transAxes)
+
+
+def residence(ax,root,cfg):
+    data=read(root/'detachment_survival.csv')
+    for i,sid in enumerate(cfg['SYSTEMS']):
+        for k,r in enumerate(('r001','r002','r003')):
+            rows=[p for p in data if p['system_id']==sid and p['replica']==r and int(p['time'])>0]
+            if rows:
+                ax.step([int(p['time']) for p in rows],[float(p['survival']) for p in rows],
+                        where='post',color=cfg['COLORS'][i],alpha=.85 if k==0 else .45,
+                        label=sid.split('RP080_')[1] if k==0 else None)
+    ax.axvline(100,color='.5',ls=':',lw=.8)
+    ax.axvline(200,color='.5',ls='--',lw=.8)
+    ax.set(xscale='log',xlabel='Detached residence [τ]',ylabel='History survival',ylim=(0,1.02))
+
+
+def conditional(axes,root,cfg):
+    data=read(root/'displacement_histograms.csv')
+    for ax,sid in zip(axes,cfg['SYSTEMS']):
+        for i,category in enumerate(('connected_unchanged','walking','detached','mixed','hop_interior_100')):
+            by_rep=defaultdict(dict)
+            for p in data:
+                if (p['system_id']==sid and p['category']==category and p['frame']=='lab'
+                        and p['kind']=='magnitude'):
+                    by_rep[p['replica']][int(p['bin'])]=int(p['count'])
+            if not by_rep:
+                continue
+            bins=sorted({b for v in by_rep.values() for b in v if b!=-9999})
+            values=[np.mean([v.get(b,0)/sum(v.values()) for v in by_rep.values()]) for b in bins]
+            ax.plot([2**((b+.5)/8) for b in bins],values,label=category.replace('_',' '),
+                    color=cfg['COLORS'][i],lw=cfg['LINE_WIDTH'])
+        ax.set(xscale='log',yscale='log',title=sid.split('RP080_')[1],
+               xlabel='Displacement magnitude [σ]',ylabel='Probability per bin')
+
+
+def local(ax,root,cfg):
+    data=read(root/'system_mobility.csv')
+    pos=0
+    ticks,labels=[],[]
+    for sid in cfg['SYSTEMS']:
+        for category in ('connected_unchanged','walking'):
+            for i,frame in enumerate(('lab','com_subtracted','local')):
+                r=next((x for x in data if (x['system_id'],x['category'],x['frame'])==(sid,category,frame)),None)
+                if r and r['MSD']:
+                    x=pos+(i-1)*.18
+                    ax.scatter(x,float(r['MSD']),color=cfg['COLORS'][i],
+                               label=frame if pos==0 else None)
+                    if r['ci_low'] and float(r['ci_low'])>0:
+                        ax.vlines(x,float(r['ci_low']),float(r['ci_high']),color=cfg['COLORS'][i],alpha=.6)
+            ticks.append(pos)
+            labels.append(sid.split('RP080_')[1]+'\n'+('Stable neighbors' if category.startswith('connected') else 'Walking'))
+            pos+=1
+    ax.set(yscale='log',ylabel='Conditional MSD per 100 τ [σ²]',xticks=ticks,xticklabels=labels)
+
+
+def transport(axes,systems,cfg):
+    rows=[r for r in systems.values() if r['associating']]
+    for ax,key,label in zip(axes,('continuous_tau','partner_tau','D'),
+                            ('Continuous bond lifetime [τ]','Sticker partner lifetime [τ]','Resolved diffusion [σ²/τ]')):
+        eligible=[r for r in rows if r[key] and num(r[key])>0]
+        has_data=False
+        for i,quantity in enumerate(('walk_rate','detach_rate')):
+            valid=[r for r in eligible if num(r[quantity])>0]
+            if valid:
+                x,y=([num(r[k]) for r in valid] for k in (key,quantity))
+                ax.scatter(x,y,color=cfg['COLORS'][i],s=18,label=quantity.replace('_',' '))
+                has_data=True
+        if has_data:
+            ax.set(xscale='log',yscale='log',xlabel=label,ylabel='Rate per star per τ')
+        else:
+            ax.set_axis_off()
+            ax.text(.5,.5,label+'\nNo positive rate and resolved predictor',
+                    ha='center',transform=ax.transAxes)
+
+
+
+def shoulder(axes,root,systems,cfg):
+    data=read(root/'scattering_local_decay.csv')
+    for ax,sid in zip(axes,cfg['SYSTEMS']):
+        for i,q in enumerate(('0.333','0.68','1.0')):
+            for frame in ('lab','com_subtracted'):
+                rows=[r for r in data if (r['system_id'],r['frame'],r['q'])==(sid,frame,q)]
+                ax.plot([int(r['time']) for r in rows],[num(r['mean_curve']) for r in rows],
+                        color=cfg['COLORS'][i],ls='-' if frame=='lab' else '--',
+                        lw=cfg['LINE_WIDTH'],label=q if frame=='lab' else None)
+        for key,style in [('median_detached_tau',':'),('median_walk_wait_tau','-.')]:
+            t=num(systems[sid][key])
+            if t>=100:
+                ax.axvline(t,ls=style,color='.4',lw=.8)
+        ax.set(xscale='log',xlabel='Lag time [τ]',ylabel='R5b local log-decay slope',
+               title=sid.split('RP080_')[1])
+
+
+def render(script,cfg):
+    plt.rcParams.update({'font.family':cfg['FONT'],'font.size':cfg['FONT_SIZE'],'pdf.fonttype':42})
+    root=script.parent.parent
+    systems={r['system_id']:r for r in read(root/'system_summary.csv')}
+    mode=cfg['MODE']
+    n=3 if mode=='rates_vs_transport' else len(cfg['SYSTEMS']) if mode in (
+        'conditional_displacements','scattering_shoulder') else 1
+    fig,axes=plt.subplots(1,max(n,1),squeeze=False,layout='constrained',
+                          figsize=(max(7,4.2*n),4.7))
+    panels=axes[0]
+    note=''
+    if mode.startswith('rates_vs_E'):
+        rate(panels[0],systems,cfg,mode[-2:])
+        note='History means and nominal intervals where wholly positive.'
+    elif mode=='detached_residence':
+        residence(panels[0],root,cfg)
+        note='Known onsets. Right-censored episodes enter survival. Positive ages shown.'
+    elif mode=='conditional_displacements':
+        conditional(panels,root,cfg)
+        note='Interior hops span variable durations. Other curves are sampled at a 100 τ lag.'
+    elif mode=='local_neighbor_motion':
+        local(panels[0],root,cfg)
+        note='Local motion subtracts the mean displacement of distinct neighbors at the interval start.'
+    elif mode=='rates_vs_transport':
+        transport(panels,systems,cfg)
+        note='D panel uses systems with resolved R4 diffusion.'
+    else:
+        shoulder(panels,root,systems,cfg)
+        note='Solid: lab. Dashed: COM-subtracted. Vertical markers: median detached age and walk wait where above cadence.'
+    for ax in panels:
+        ax.grid(alpha=.16)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(frameon=False,fontsize=cfg['LEGEND_SIZE'])
+        if cfg['X_LIMITS']:
+            ax.set_xlim(cfg['X_LIMITS'])
+        if cfg['Y_LIMITS']:
+            ax.set_ylim(cfg['Y_LIMITS'])
+    fig.supxlabel(note,fontsize=8)
+    for ext in cfg['FORMATS']:
+        meta={'CreationDate':None,'ModDate':None} if ext=='pdf' else None
+        fig.savefig(script.with_suffix('.'+ext),dpi=cfg['DPI'],metadata=meta)
+    plt.close(fig)

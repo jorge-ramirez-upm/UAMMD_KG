@@ -1,0 +1,48 @@
+"""Generate portable standalone Python figure entry points."""
+from pathlib import Path
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+CENTER='F04_N010_RP080_'
+NAMES=('rates_vs_Ea','rates_vs_Ee','detached_residence','conditional_displacements',
+       'local_neighbor_motion','rates_vs_transport','scattering_shoulder')
+TEMPLATE='''"""Regenerate this R6 figure with python3 {name}.py.
+
+Reads only the derived CSVs in this script's parent directory.
+"""
+from pathlib import Path
+from plot_r6 import render
+
+MODE = {name!r}
+SYSTEMS = {systems!r}
+EA = {ea!r}
+EE = {ee!r}
+COLORS = ('#2166ac', '#d26322', '#008674', '#924c96', '#836400')
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+LINE_WIDTH = 1.4
+LEGEND_SIZE = 8
+X_LIMITS = None
+Y_LIMITS = None
+FORMATS = ('pdf', 'png')
+DPI = 155
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def build(root,systems):
+    available={r['system_id'] for r in systems if r['associating']}
+    ea=[(CENTER+f'EE08_EA{x:02d}',x) for x in (4,6,8,10) if CENTER+f'EE08_EA{x:02d}' in available]
+    ee=[(CENTER+f'EE{x:02d}_EA04',x) for x in (4,6,8,10,12) if CENTER+f'EE{x:02d}_EA04' in available]
+    chosen=[CENTER+s for s in ('EE08_EA04','EE08_EA10','EE12_EA04') if CENTER+s in available]
+    folder=root/'figures'
+    folder.mkdir()
+    (folder/'plot_r6.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+    for name in NAMES:
+        script=folder/f'{name}.py'
+        script.write_text(TEMPLATE.format(name=name,systems=chosen,ea=ea,ee=ee))
+        subprocess.run([sys.executable,str(script)],check=True)
+    return [str(p.relative_to(root)) for p in sorted(folder.iterdir()) if p.is_file()]
