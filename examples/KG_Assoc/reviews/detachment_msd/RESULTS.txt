@@ -1,0 +1,122 @@
+"""Summarize independent histories and publish the R6d tables and figures."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from types import FunctionType
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R6D.txt'))
+C = runpy.run_path(str(HERE.parent/'local_network/RESULTS.txt'))
+template = C['summarize']
+summarize = FunctionType(template.__code__,
+                         dict(template.__globals__,KEYS={'curves':('time','frame','category')}))
+CENTRAL = 'F04_N010_RP080_'
+FOCUS = tuple(CENTRAL+s for s in ('EE08_EA08','EE08_EA10','EE12_EA04'))
+
+
+def late_rows(valid):
+    late = set(R['TIMES'][-5:])
+    for path,receipt in valid:
+        job = receipt['history']
+        for r in R['table'](path/'curves.csv'):
+            if int(r['time']) in late and r['category'] in ('A','B','C0','C1','C1_10000','C1_100000'):
+                yield dict(system=job['system_id'],replica=job['replica'],**r)
+
+
+def report(path,valid,late,mode):
+    lines = ['# R6d long-time MSD and complete detachment','',
+             f'Analyzed {len(valid)} histories in {mode} mode over 138 lags through 900,000 τ.',
+             'The maximum A+B+C0+C1 reconstruction residual across histories was '
+             f"{max(r['max_partition_error'] for _,r in valid):.3g}.",
+             'C0 starts detached. C1 starts attached and experiences complete detachment. '
+             'C1 displacement spans the entire lag interval.',
+             '', '## Late-lag coverage and sensitivity','',
+             'The table reports ranges over the final five adjacent lags separately by history. '
+             'The residence share is the fraction of C1 weighted MSD from intervals with '
+             'at least 10,000 τ cumulative detachment. It describes the residence of the '
+             'interval, while its MSD includes motion during attached portions.',
+             '', '| System | Replica | Frame | C1 population (%) | C1 MSD share (%) | C1 enrichment | C1 distinct stars | Residence share (%) |',
+             '|---|---|---|---:|---:|---:|---:|---:|']
+    bins = {(r['system'],r['replica'],r['frame'],r['time'],r['category']):r for r in late}
+    def show(values,scale=1):
+        values = [float(v)*scale for v in values if v not in ('',None)]
+        return f'{min(values):.3g}–{max(values):.3g}' if values else '—'
+    for system in FOCUS:
+        for directory,receipt in valid:
+            job = receipt['history']
+            if job['system_id']!=system:
+                continue
+            replica = job['replica']
+            for frame in R['FRAMES']:
+                keys = [(system,replica,frame,str(t)) for t in R['TIMES'][-5:]]
+                rows = [bins[key+('C1',)] for key in keys]
+                residence = []
+                for key,row in zip(keys,rows):
+                    numerator = sum(float(bins[key+(k,)]['weighted_MSD'])
+                                    for k in ('C1_10000','C1_100000'))
+                    residence.append(R['ratio'](numerator,float(row['weighted_MSD'])))
+                values = [show((r['P'] for r in rows),100),
+                          show((r['MSD_fraction'] for r in rows),100),
+                          show(r['enrichment'] for r in rows), show(r['stars'] for r in rows),
+                          show(residence,100)]
+                lines.append('| '+' | '.join((system.removeprefix(CENTRAL),replica,frame,*values))+' |')
+    lines += ['', '## Interpretation','',
+              'An enrichment above one means the interval class contributes a greater share of '
+              'MSD than its population fraction. Compare both frames, the three history ranges '
+              'and the complete lag curves. Adjacent lags reuse origins and are correlated. '
+              'These conditioned contributions do not identify asymptotic diffusion coefficients. '
+              'Zero-population classes contribute zero weighted MSD and have undefined conditional '
+              'MSD and enrichment. Distinct stars describe coverage. Histories are the uncertainty units.']
+    if mode=='smoke':
+        lines+=['','Single-history numerical smoke. Ensemble conclusions await manual execution.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root,valid,config):
+    target = root/'results'
+    identities = {r['history']['history_sha256']:r['outputs'] for _,r in valid}
+    if target.exists():
+        seal = R['read_json'](target/'complete.json')
+        R['need'](target.resolve()==target and seal['histories']==identities and
+                  all(R['digest'](target/n)==v for n,v in seal['files'].items()),'results seal differs')
+        return
+    with tempfile.TemporaryDirectory(dir=root,prefix='.publish-') as name:
+        pending = Path(name)/'results'
+        pending.mkdir()
+        rows = summarize(valid,'curves')
+        for row in rows:
+            row['nonempty_histories'] = row['MSD_n']
+        R['save'](pending/'ensemble_curves.csv',rows)
+        late = list(late_rows(valid))
+        R['save'](pending/'late_history_comparison.csv',late)
+        report(pending/'report.md',valid,late,config['mode'])
+        figures = pending/'figures'
+        figures.mkdir()
+        systems = sorted({r['system'] for r in rows})
+        focus = [s for s in FOCUS if s in systems]
+        central = [s for s in systems if s.startswith(CENTRAL)]
+        template = (HERE/'PLOT.txt').read_text()
+        plots = (
+            ('fractional_contributions','MSD_fraction','lab',focus,'AB01'),
+            ('conditional_msd','MSD','com_subtracted',focus,'AB01'),
+            ('enrichment','enrichment','com_subtracted',focus,'AB01'),
+            ('frame_comparison','MSD_fraction','both',focus,'01'),
+            ('c1_residence','MSD_fraction','both',focus,'bins'),
+            ('central_series','MSD_fraction','both',central,'1'),
+            ('all_systems','MSD_fraction','com_subtracted',systems,'01'),
+        )
+        for title,field,frame,selected,groups in plots:
+            if not selected:
+                continue
+            plot = figures/(title+'.py')
+            plot.write_text('"""Regenerate the R6d figure from ../ensemble_curves.csv."""\n'
+                            f'FIELD={field!r}\nFRAME={frame!r}\nSYSTEMS={selected!r}\n'
+                            f'GROUPS={groups!r}\n'+template)
+            subprocess.run([sys.executable,str(plot)],cwd=figures,check=True)
+        files = {str(p.relative_to(pending)):R['digest'](p)
+                 for p in pending.rglob('*') if p.is_file()}
+        R['B']['atomic_json'](pending/'complete.json',dict(histories=identities,files=files))
+        os.rename(pending,target)

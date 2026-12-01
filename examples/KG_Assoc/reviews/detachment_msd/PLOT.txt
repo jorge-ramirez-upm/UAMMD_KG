@@ -1,0 +1,61 @@
+DPI = 160
+FORMATS = ('pdf','png')
+COLORS = ('#19669b','#985209','#6244a0','#b12731','#007969','#855a26','#6a6a6a')
+
+import csv
+from collections import defaultdict
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def main():
+    directory = Path(__file__).resolve().parent
+    groups = ([f'C1_{lo}' for lo in (0,1,100,200,1000,10000,100000)] if GROUPS=='bins'
+              else [{'0':'C0','1':'C1'}.get(c,c) for c in GROUPS])
+    frames = ('lab','com_subtracted') if FRAME=='both' else (FRAME,)
+    rows = defaultdict(list)
+    with (directory.parent/'ensemble_curves.csv').open() as stream:
+        for r in csv.DictReader(stream):
+            if r['system'] in SYSTEMS and r['frame'] in frames and r['category'] in groups:
+                rows[r['system'],r['frame'],r['category']].append(r)
+    cols = min(3,len(SYSTEMS))
+    nrows = (len(SYSTEMS)+cols-1)//cols
+    fig,axes = plt.subplots(nrows,cols,squeeze=False,layout='constrained',
+                            figsize=(4.3*cols,3.2*nrows))
+    for sid,ax in zip(SYSTEMS,axes.flat):
+        for i,k in enumerate(groups):
+            for f,frame in enumerate(frames):
+                data = sorted(rows[sid,frame,k],key=lambda r:int(r['time']))
+                t = [int(r['time']) for r in data]
+                y = np.array([float(r[FIELD+'_mean']) if r[FIELD+'_mean'] else np.nan for r in data])
+                sd = np.array([float(r[FIELD+'_sd']) if r[FIELD+'_sd'] else np.nan for r in data])
+                log = FIELD in ('MSD','enrichment')
+                if log:
+                    y[y<=0] = np.nan
+                low = y-sd
+                if log:
+                    low[low<=0] = np.nan
+                name = (f'≥{k[3:]} τ bin' if GROUPS=='bins' else k)
+                name += f' · {frame}' if FRAME=='both' else ''
+                solid = np.array([int(r['nonempty_histories'])==int(r['histories']) and
+                                  float(r['stars_mean'])>=10 for r in data])
+                ax.plot(t,y,color=COLORS[i],ls=('-','--')[f],alpha=.3)
+                ax.plot(t,np.where(solid,y,np.nan),color=COLORS[i],ls=('-','--')[f],label=name)
+                ax.fill_between(t,np.where(solid,low,np.nan),y+sd,color=COLORS[i],alpha=.09)
+        ax.set(xscale='log',yscale='log' if log else 'linear',xlabel='Lag (τ)',ylabel=FIELD,
+               title=sid.removeprefix('F04_N010_RP080_'))
+        if FIELD=='enrichment':
+            ax.axhline(1,color='.5',lw=.7)
+    for ax in list(axes.flat)[len(SYSTEMS):]:
+        ax.set_visible(False)
+    axes[0,0].legend(fontsize=6,ncol=2)
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R6d'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()

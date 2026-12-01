@@ -1,0 +1,82 @@
+// R6c residence clock and R6b class predicate, reduced only for class C.
+struct Residence {
+  std::vector<int> tau;
+  void snapshot(const Network& network,int tick) {
+    for (const auto& s : network.state)
+      tau.push_back(s.residence+(s.attached ? 0 : tick-s.last_transition));
+  }
+};
+Residence index_at_origin;
+
+int subclass(const State& start,const State& end) {
+  return category(start,end)==2 ? (start.attached ? 1 : 0) : -1;
+}
+
+struct Group {
+  long long n=0, residence=0, episodes=0, stars=0;
+  double lab=0, global=0;
+  void add(int tau,int spells,double a,double b) {
+    ++n;
+    residence+=tau;
+    episodes+=spells;
+    lab+=a;
+    global+=b;
+  }
+};
+
+void measure_detachment(const std::vector<State>& states,const std::vector<Vec>& xyz,
+                        const std::vector<Vec>& mean,int stars,int frames,
+                        const std::vector<int>& lags) {
+  // C0, C1, C1 endpoint detached, C1 any reattachment, C1 multiple,
+  // then seven C1 residence bins. Diagnostics can overlap.
+  constexpr int groups=12;
+  constexpr std::array<int,6> thresholds{1,100,200,1000,10000,100000};
+  std::vector<std::array<Group,groups>> results(lags.size());
+#pragma omp parallel for schedule(dynamic,1)
+  for (int l=0; l<static_cast<int>(lags.size()); ++l) {
+    const int lag=lags[l];
+    auto& out=results[l];
+    std::vector<unsigned> seen(stars);
+    for (int t=0; t<frames-lag; ++t) {
+      const auto a=std::size_t(t)*stars,b=a+std::size_t(lag)*stars;
+      Vec drift{};
+      for (int d=0; d<3; ++d) drift[d]=mean[t+lag][d]-mean[t][d];
+      for (int i=0; i<stars; ++i) {
+        const auto& start=states[a+i];
+        const auto& end=states[b+i];
+        const int c=subclass(start,end);
+        if (c<0) continue;
+        const int tau=index_at_origin.tau[b+i]-index_at_origin.tau[a+i];
+        const int episodes=end.detach-start.detach+!start.attached;
+        double lab=0,global=0;
+        for (int d=0; d<3; ++d) {
+          const double dx=xyz[b+i][d]-xyz[a+i][d],relative=dx-drift[d];
+          lab+=dx*dx;
+          global+=relative*relative;
+        }
+        const auto add=[&](int k) {
+          out[k].add(tau,episodes,lab,global);
+          seen[i]|=1u<<k;
+        };
+        add(c);
+        if (c==1) {
+          if (!end.attached) add(2);
+          if (end.attach>start.attach) add(3);
+          if (episodes>1) add(4);
+          add(5+std::distance(thresholds.begin(),
+                              std::upper_bound(thresholds.begin(),thresholds.end(),tau)));
+        }
+      }
+    }
+    for (auto mask : seen)
+      for (int k=0; k<groups; ++k) out[k].stars+=(mask>>k)&1;
+  }
+  std::cout << std::setprecision(17);
+  for (std::size_t l=0; l<lags.size(); ++l) {
+    for (int k=0; k<groups; ++k) {
+      const auto& g=results[l][k];
+      std::cout << lags[l]*100 << ',' << k << ',' << g.n << ',' << g.stars
+                << ',' << g.residence << ',' << g.episodes << ',' << g.lab << ',' << g.global << '\n';
+    }
+  }
+}

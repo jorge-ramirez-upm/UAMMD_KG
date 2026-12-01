@@ -1,0 +1,157 @@
+"""R6d CPU analysis of long-time MSD and complete detachment."""
+import argparse
+import csv
+import math
+import os
+from pathlib import Path
+import runpy
+import subprocess
+from types import FunctionType, SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+OLD = HERE.parent/'local_network'
+C = runpy.run_path(str(OLD/'R6C.txt'))
+B = C['B']
+need, digest, table, save, read_json = (C[k] for k in ('need','digest','table','save','read_json'))
+OUT = C['DYNAMICS']/'detachment_msd_v1'
+SMOKE = C['DYNAMICS']/'detachment_msd_v1_smoke'
+TIMES = C['TIMES']
+FRAMES = ('lab','com_subtracted')
+GROUPS = ('C0','C1','C1_endpoint_detached','C1_reattached','C1_multiple',
+          'C1_0','C1_1','C1_100','C1_200','C1_1000','C1_10000','C1_100000')
+PRODUCTS = ('curves.csv',)
+ratio = C['ratio']
+
+
+def build(reader,reducer):
+    # Reuse R6c's source hooks and compile only the C-subclass reducer in scratch.
+    def compile_source(args, **kwargs):
+        generated = reducer.with_suffix('.cpp')
+        if str(generated) in args:
+            source = generated.read_text()
+            for old,new in (('#include "LOCAL.txt"','#include "DETACH.txt"'),
+                            ('measure_local(states,positions,mean,stars,frames,lags,qs);',
+                             'measure_detachment(states,positions,mean,stars,frames,lags);')):
+                need(source.count(old)==1,f'R6c reducer hook differs: {old}')
+                source = source.replace(old,new)
+            generated.write_text(source)
+            args = [*args,'-I',str(HERE)]
+        return subprocess.run(args,**kwargs)
+    original = C['build']
+    build_r6c = FunctionType(original.__code__,
+                             dict(original.__globals__,subprocess=SimpleNamespace(run=compile_source)))
+    build_r6c(reader,reducer)
+
+
+def preflight(smoke):
+    inputs,config = C['preflight'](smoke)
+    seal = read_json(C['OUT']/'results/complete.json')['histories']
+    driver = runpy.run_path(str(HERE.parent/'connectivity_scattering/R6B.txt'))
+    driver['completed'].__globals__['PRODUCTS'] = C['PRODUCTS']
+    selected = []
+    for row,job in inputs:
+        match = driver['completed'](C['OUT'],job)
+        need(match and match[1]['outputs']==seal[job['history_sha256']],
+             'R6c completion differs from seal')
+        selected.append((row,dict(job,r6c_attempt=str(match[0]),r6c_outputs=match[1]['outputs'])))
+    config['inputs'] = [j for _,j in selected]
+    config['sources'].update({str(p.relative_to(B['R6']['REPO'])):digest(p)
+                              for p in sorted(HERE.glob('*.txt'))})
+    return selected,config
+
+
+def close(a,b):
+    return math.isclose(a,b,abs_tol=1e-10,rel_tol=1e-10)
+
+
+def parse(raw,job,attempt):
+    path = Path(job['r6c_attempt'])
+    for n,v in job['r6c_outputs'].items():
+        need(digest(path/n)==v['sha256'],'R6c input changed')
+    prior = {(int(r['time']),r['frame'],r['category']):r for r in table(path/'curves.csv')}
+    totals = {(int(r['time']),r['frame']):r for r in table(path/'reconstruction.csv')}
+    moments = {}
+    with raw.open() as stream:
+        events,*records = csv.reader(stream)
+    need(events[0]=='events' and dict(zip(B['EVENTS'],map(int,events[1:])))==job['expected'],
+         'ordered replay disagrees with R6')
+    for time,k,n,stars,tau,episodes,lab,global_msd in records:
+        key = int(time),GROUPS[int(k)]
+        n,stars,tau,episodes = map(int,(n,stars,tau,episodes))
+        values = (float(lab),float(global_msd))
+        need(key not in moments and 0<=stars<=min(n,job['stars']) and 0<=tau<=n*key[0]
+             and episodes>=n and all(math.isfinite(v) and v>=0 for v in values),'invalid moments')
+        moments[key] = (n,stars,tau,episodes,*values)
+    rows = []
+    error = 0.
+    for t in TIMES:
+        split = [moments[t,k] for k in GROUPS]
+        need(sum(v[0] for v in split[5:])==split[1][0],'C1 residence partition differs')
+        for f,frame in enumerate(FRAMES):
+            base = totals[t,frame]
+            n,total = int(base['n']),float(base['MSD'])
+            c = prior[t,frame,'C']
+            sums = [v[4+f] for v in split]
+            need(split[0][0]+split[1][0]==int(c['n']) and
+                 close(sum(sums[:2])/n,float(c['weighted_MSD'])) and
+                 close(sum(sums[5:])/n,sums[1]/n),'C subclass reconstruction differs')
+            reconstructed = sum(float(prior[t,frame,k]['weighted_MSD']) for k in 'AB')+sum(sums[:2])/n
+            need(close(total,reconstructed) and
+                 sum(int(prior[t,frame,k]['n']) for k in 'AB')+split[0][0]+split[1][0]==n,
+                 'A+B+C0+C1 partition differs')
+            error = max(error,abs(total-reconstructed))
+            for k in ('A','B','C',*GROUPS):
+                if k in 'ABC':
+                    old = prior[t,frame,k]
+                    count,stars = int(old['n']),int(old['stars_R6b'])
+                    weighted = float(old['weighted_MSD'])
+                    msd = float(old['MSD']) if old['MSD'] else None
+                    tau = episodes = None
+                else:
+                    count,stars,tau,episodes,*squared = moments[t,k]
+                    weighted,msd = squared[f]/n,ratio(squared[f],count)
+                rows.append(dict(time=t,frame=frame,category=k,n=count,stars=stars,
+                                 P=count/n,MSD=msd,weighted_MSD=weighted,
+                                 MSD_fraction=ratio(weighted,total),
+                                 enrichment=ratio(msd,total) if msd is not None else None,
+                                 total_MSD=total,residual=reconstructed-total,
+                                 detached_tau=tau,episodes=episodes,
+                                 mean_detached_tau=ratio(tau,count) if tau is not None else None,
+                                 mean_episodes=ratio(episodes,count) if episodes is not None else None))
+    save(attempt/'curves.csv',rows)
+    return dict(max_partition_error=error)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode in ('check','smoke','execute','status'):
+        modes.add_argument('--'+mode,action='store_true')
+    parser.add_argument('--threads',type=int,default=4)
+    parser.add_argument('--smoke-output',action='store_true')
+    args = parser.parse_args()
+    need(args.threads>0 and (not args.smoke_output or args.status),'invalid mode')
+    root = SMOKE if args.smoke or args.smoke_output else OUT
+    need(root.resolve()==root,'redirected output directory')
+    driver = runpy.run_path(str(HERE.parent/'connectivity_scattering/R6B.txt'))
+    driver['execute'].__globals__.update(HERE=HERE,PRODUCTS=PRODUCTS,build=build,parse=parse)
+    if args.status:
+        driver['status'](root)
+        return
+    need(os.access(root.parent,os.W_OK|os.X_OK),'output parent is not writable')
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} histories | {len(TIMES)} lags | {root}',flush=True)
+    if (root/'run_manifest.json').exists():
+        need(read_json(root/'run_manifest.json')['configuration']==config,'incompatible manifest')
+    if args.check:
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['g++','-fopenmp','-x','c++','-','-o',str(Path(work)/'probe')],
+                           input='int main(){return 0;}\n',text=True,check=True)
+        print('PASS preflight')
+    else:
+        driver['execute'](root,inputs,config,args.threads)
+
+
+if __name__=='__main__':
+    main()

@@ -1,0 +1,76 @@
+"""R6d numerical fixtures and portable figure regeneration."""
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parents[1]
+R = runpy.run_path(str(HERE/'R6D.txt'))
+P = runpy.run_path(str(HERE/'RESULTS.txt'))
+
+with tempfile.TemporaryDirectory() as name:
+    work = Path(name)
+    if sys.argv[1:]==['--figures']:
+        source = R['SMOKE']/'results'
+        target = work/'figures'
+        target.mkdir()
+        shutil.copyfile(source/'ensemble_curves.csv',work/'ensemble_curves.csv')
+        plots = list((source/'figures').glob('*.py'))
+        assert len(plots)==7
+        for plot in plots:
+            script = target/plot.name
+            shutil.copyfile(plot,script)
+            subprocess.run([sys.executable,str(script)],cwd=target,check=True)
+            for ext in ('.pdf','.png'):
+                assert R['digest'](script.with_suffix(ext))==R['digest'](plot.with_suffix(ext))
+        print('PASS 7 byte-identical figure sets')
+    else:
+        R['build'](work/'reader',work/'reducer')
+        gen = work/'reducer.cpp'
+        gen.write_text(gen.read_text().split('int main(')[0])
+        test = work/'test.cpp'
+        test.write_text(r'''
+#include "reducer.cpp"
+#include <cassert>
+int main() {
+  State attached,detached,reattached,multiple;
+  attached.attached=true;
+  detached.detach=1;
+  reattached=detached;
+  reattached.attached=true;
+  reattached.attach=1;
+  multiple=reattached;
+  multiple.detach=2;
+  multiple.attached=false;
+  State initial;
+  assert(subclass(initial,initial)==0);
+  assert(subclass(attached,multiple)==1);
+  assert(subclass(attached,reattached)==1);
+  assert(subclass(attached,attached)==-1);
+  const std::vector<State> states{initial,attached,attached,attached,
+                                  initial,multiple,reattached,attached};
+  index_at_origin.tau={0,0,0,0,100,65,21,0};
+  const std::vector<Vec> xyz{{0,0,0},{0,0,0},{0,0,0},{0,0,0},
+                             {1,0,0},{2,0,0},{3,0,0},{4,0,0}};
+  const std::vector<Vec> means{{0,0,0},{2.5,0,0}};
+  measure_detachment(states,xyz,means,4,2,{1});
+}
+''')
+        args = [*R['B']['CXX'],'-fopenmp','-I',str(HERE),'-I',
+                str(HERE.parent/'bond_network_rheology'),str(test),'-o',str(work/'test')]
+        subprocess.run(args,check=True)
+        result = subprocess.check_output([str(work/'test')],text=True)
+        rows = [list(map(float,row.split(','))) for row in result.splitlines()]
+        assert rows[0][2:] == [1,1,100,1,1,2.25]
+        assert rows[1][2:] == [2,2,86,3,13,.5]
+        assert rows[2][2:] == rows[4][2:] == [1,1,65,2,4,.25]
+        assert rows[3][2:] == rows[1][2:]
+        assert rows[5][2:] == [0]*6
+        assert sum(r[6] for r in rows[5:]) == rows[1][6]
+        assert R['ratio'](0,0) is None
+        stats = P['C']['S']['stats']
+        assert stats('x',[1,2,3])['x_sd']==1
+        assert stats('x',[1,2])['x_lo95'] is None
+        print('PASS C0/C1 geometry, reattachment, empty groups, residence sums and history uncertainty')
