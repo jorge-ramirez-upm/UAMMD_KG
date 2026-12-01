@@ -1,0 +1,354 @@
+"""Restartable CPU analysis of detailed-q star COM self scattering."""
+import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import csv
+from datetime import datetime, timezone
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from types import FunctionType
+
+import matplotlib
+import numpy as np
+import scipy
+
+WAVEVECTORS = ('0.1', '0.15', '0.22', '0.333', '0.47', '0.68', '1.0', '1.5')
+HERE = Path(__file__).resolve().parent
+OLD = HERE.parent/'scattering_qscan'
+QSCAN = runpy.run_path(str(OLD/'QSCAN.txt'))
+R5, R4, R3, DATA = (QSCAN[k] for k in ('R5','R4','R3','DATA'))
+require, table, digest = (R3[k] for k in ('need','table','digest'))
+DYNAMICS = DATA/'analysis/dynamics'
+DEFAULT = DYNAMICS/'com_self_scattering_detailed_q_v1'
+SMOKE = DYNAMICS/'com_self_scattering_detailed_q_v1_smoke'
+SAMPLES = ('F04_N010_RP080_NONASSOC','F04_N010_RP080_EE08_EA10')
+READER = HERE.parent/'molecular_transport/READ_COM.txt'
+LAGS = QSCAN['LAGS']
+TIMES = tuple(int(lag)*100 for lag in LAGS)
+FRAMES = QSCAN['FRAMES']
+COLUMNS = ('frame','q','time','origins','stars','Fs')
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def frames(row):
+    return ('lab','com_subtracted') if row['category']=='associating' else ('lab',)
+
+
+def kernels(qs):
+    # Bind the unchanged R5 q-scan FFT function to independent private q
+    # namespaces so progress can be emitted per q from bounded workers.
+    fft = QSCAN['angular_curves']
+    return {q:FunctionType(fft.__code__,dict(fft.__globals__,Q=(q,)),fft.__name__,
+                           fft.__defaults__) for q in qs}
+
+
+def correlation(fft,positions,relative,lags=LAGS):
+    axes = fft(positions,lags,relative)[0]
+    return np.einsum('dt,d->t',axes,QSCAN['WEIGHTS'])
+
+
+def source_paths():
+    return [*sorted(HERE.glob('*.txt')), OLD/'QSCAN.txt', OLD/'SUMMARIZE.txt', READER,
+            HERE.parent/'scattering_partner_exchange/SCATTER.txt',
+            HERE.parent/'molecular_transport/MSD.txt',
+            HERE.parent/'bond_network_rheology/ANALYZE.txt',
+            HERE.parent/'rheology_exploratory/ANALYZE.txt',
+            HERE.parents[1]/'analysis/com_transport.py',
+            HERE.parents[1]/'analysis/analyze_p42_rheology_pilot.py']
+
+
+def load_inputs(smoke=False, validate_files=True):
+    manifest = table(DATA/'manifests/trajectories.csv')
+    systems = table(DATA/'manifests/systems.csv')
+    auth = {(r['system_id'],r['replica']):r for r in table(R4['OUT']/'inputs.csv')}
+    expected = {(r['system_id'],rep) for r in systems for rep in ('r001','r002','r003')}
+    require(len(systems)==23 and len(expected)==len(manifest)==len(auth)==69 and
+            {(r['system_id'],r['replica']) for r in manifest}==expected==set(auth)
+            and manifest==table(R5['OUT']/'input_manifest.csv'), 'canonical/R4/R5 inventory differs')
+    selected = [r for r in manifest if not smoke or
+                (r['system_id'] in SAMPLES and r['replica']=='r001')]
+    size = 0
+    inputs = []
+    for row in selected:
+        sid,rep = row['system_id'],row['replica']
+        record = auth[sid,rep]
+        folder = DATA/row['canonical_directory']
+        path = folder/'run.com_trajectory'
+        receipt = folder/'validated.json'
+        expected_hash = json.loads(row['output_sha256'])[path.name]
+        require(record['history_sha256']==row['history_sha256'] and
+                record['receipt_sha256']==row['receipt_sha256'] and
+                record['com_sha256']==expected_hash and int(record['frames'])==FRAMES,
+                f'R4 history binding differs: {sid}/{rep}')
+        if validate_files:
+            require(folder.resolve(strict=True)==Path(row['original_directory'])
+                    and path.is_file() and receipt.is_file() and
+                    receipt.resolve(strict=True)==Path(row['receipt']), f'invalid original target: {folder}')
+            require(digest(receipt)==row['receipt_sha256'], f'original receipt changed: {receipt}')
+            evidence = read_json(receipt)
+            endpoint = evidence['numerical']['endpoint']['files'][path.name]
+            require(evidence['status']=='independently_validated' and
+                    evidence['identity']['history_sha256']==row['history_sha256'] and
+                    evidence['output_sha256'][str(path.resolve())]==expected_hash==endpoint['sha256']
+                    and path.stat().st_size==endpoint['size'], f'COM receipt binding differs: {path}')
+            size += endpoint['size']
+        inputs.append(dict(system_id=sid,replica=rep,history_sha256=row['history_sha256'],
+                           receipt_sha256=row['receipt_sha256'],com_sha256=expected_hash,
+                           stars=int(record['stars']),frames=list(frames(row)),
+                           original=str(path.resolve())))
+    require(len(inputs)==(2 if smoke else 69),'incorrect execution scope')
+    return selected, inputs, size
+
+
+def configuration(inputs,smoke):
+    require(WAVEVECTORS and all(math.isfinite(float(q)) and float(q)>0 for q in WAVEVECTORS)
+            and len({float(q) for q in WAVEVECTORS})==len(WAVEVECTORS),
+            'wavevectors must be distinct positive magnitudes')
+    return dict(mode='smoke' if smoke else 'production',q=list(WAVEVECTORS),
+                times=list(TIMES),cadence_tau=100,trajectory_frames=FRAMES,
+                orientation_weights=QSCAN['WEIGHTS'].tolist(),
+                orientation_axes=QSCAN['ORIENTATIONS'].tolist(),
+                inputs=inputs,versions=dict(python=sys.version.split()[0],numpy=np.__version__,
+                                           scipy=scipy.__version__,matplotlib=matplotlib.__version__),
+                sources_sha256={str(p.relative_to(HERE.parent.parent)):digest(p)
+                                for p in source_paths()})
+
+
+def atomic_json(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        json.dump(value,stream,indent=2,allow_nan=False)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+        temp = Path(stream.name)
+    temp.replace(path)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def batch_manifest(root,config):
+    target = root/'run_manifest.json'
+    if target.exists():
+        require(not target.is_symlink() and read_json(target)['configuration']==config,
+                'analysis configuration differs. Choose a new --output directory')
+        return
+    require(all(p.name=='.run.lock' for p in root.iterdir()),
+            'existing output directory lacks a manifest. Choose a new --output directory')
+    atomic_json(target,dict(configuration=config,started_at=now(),
+                            git_sha=subprocess.check_output(['git','rev-parse','HEAD'],
+                                      cwd=HERE.parents[3],text=True).strip()))
+
+
+def history_dir(root,job):
+    return root/'curves'/job['system_id']/job['replica']
+
+
+def validate_curve(path,job,qs,times):
+    require(path.is_file() and not path.is_symlink(),f'missing curve: {path}')
+    with path.open(newline='') as stream:
+        reader = csv.DictReader(stream)
+        require(tuple(reader.fieldnames or ())==COLUMNS, f'curve schema differs: {path}')
+        rows=list(reader)
+    expected=[(frame,q,t) for frame in job['frames'] for q in qs for t in times]
+    require([(r['frame'],r['q'],int(r['time'])) for r in rows]==expected,
+            f'incomplete or reordered curve: {path}')
+    require(all(int(r['origins'])==FRAMES-int(r['time'])//100 and
+                int(r['stars'])==job['stars'] and math.isfinite(float(r['Fs'])) and
+                abs(float(r['Fs']))<=1.00001 for r in rows),f'invalid correlation or support: {path}')
+    return rows
+
+
+def completed(parent,job,qs,times,verify):
+    require(parent.resolve()==parent,'redirected history output directory')
+    for attempt in sorted(parent.glob('attempt-*'),reverse=True):
+        if attempt.is_symlink() or not attempt.is_dir():
+            continue
+        file=attempt/'complete.json'
+        if not file.is_file() or file.is_symlink():
+            continue
+        curve=attempt/'curve.csv'
+        try:
+            receipt=read_json(file)
+            if (receipt['history']!=job or receipt['q']!=list(qs) or receipt['times']!=list(times)
+                    or not curve.is_file() or curve.is_symlink() or
+                    receipt['bytes']!=curve.stat().st_size):
+                continue
+            if verify:
+                require(digest(curve)==receipt['curve_sha256'],'curve digest differs')
+                validate_curve(curve,job,qs,times)
+            return attempt,receipt
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+    return None
+
+
+def fresh_attempt(parent):
+    require(parent.resolve()==parent,'redirected history output directory')
+    parent.mkdir(parents=True,exist_ok=True)
+    for index in range(1,100000):
+        attempt=parent/f'attempt-{index:05d}'
+        try:
+            attempt.mkdir()
+            return attempt
+        except FileExistsError:
+            continue
+    raise ValueError(f'no free attempt name at {parent}')
+
+
+def compute(row,job,attempt,reader,fft):
+    stamp=time.monotonic()
+    path=Path(job['original'])
+    pinned={}
+    R3['pin'](path,job['com_sha256'],pinned)
+    meta=R4['metadata_for'](path)
+    ids=meta['molecule_ids']
+    require(meta['origin_id']==str(path.with_name('run')) and meta['dt']==.01 and
+            meta['origin_step']==int(row['start_step']) and meta['cadence_steps']==10000
+            and len(ids)==job['stars'] and int(row['end_step'])-meta['origin_step']==FRAMES*10000,
+            'COM header differs')
+    name=f"{job['system_id']}/{job['replica']}"
+    with tempfile.TemporaryDirectory(prefix='r5b-com-') as name_tmp:
+        scratch=Path(name_tmp)
+        raw, idfile=scratch/'com.bin',scratch/'ids'
+        idfile.write_text(' '.join(map(str,ids)))
+        subprocess.run([str(reader),str(path),str(raw),str(idfile),str(meta['origin_step']),
+                        '10000',str(FRAMES)],check=True)
+        positions=np.memmap(raw,mode='r',dtype=np.float64,shape=(FRAMES,len(ids),3))
+        with (attempt/'curve.tmp').open('x',newline='') as stream:
+            out=csv.DictWriter(stream,COLUMNS,lineterminator='\n')
+            out.writeheader()
+            for frame in job['frames']:
+                for q,kernel in fft.items():
+                    print(f'{name} {frame} q={q}',flush=True)
+                    corr=correlation(kernel,positions,frame=='com_subtracted')
+                    out.writerows(dict(frame=frame,q=q,time=t,origins=FRAMES-t//100,
+                                       stars=len(ids),Fs=v) for t,v in zip(TIMES,corr))
+            stream.flush()
+            os.fsync(stream.fileno())
+        del positions
+    require(R3['signature'](path)==pinned[path],f'COM input changed: {path}')
+    curve=attempt/'curve.csv'
+    validate_curve(attempt/'curve.tmp',job,WAVEVECTORS,TIMES)
+    (attempt/'curve.tmp').replace(curve)
+    cost=time.monotonic()-stamp
+    atomic_json(attempt/'complete.json',dict(history=job,q=list(WAVEVECTORS),times=list(TIMES),
+                 curve_sha256=digest(curve),bytes=curve.stat().st_size,seconds=cost,completed_at=now()))
+
+
+def bounded_jobs(items,workers,run):
+    """Submit at most one history per worker, even during interruption."""
+    pending=iter(items)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        active=set()
+        for _ in range(workers):
+            item=next(pending,None)
+            if item is not None:
+                active.add(pool.submit(run,item))
+        while active:
+            done,active=wait(active,return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future.result()
+                item=next(pending,None)
+                if item is not None:
+                    active.add(pool.submit(run,item))
+
+
+def execute(root,selected,config,workers):
+    root.mkdir(exist_ok=True)
+    require(not (root/'.run.lock').is_symlink(),'redirected execution lock')
+    with (root/'.run.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        batch_manifest(root,config)
+        jobs=config['inputs']
+        valid={j['history_sha256']:p for j in jobs
+               if (p:=completed(history_dir(root,j),j,WAVEVECTORS,TIMES,True))}
+        print(f'{len(valid)}/{len(jobs)} authenticated complete',flush=True)
+        pending=[(row,j) for row,j in zip(selected,jobs) if j['history_sha256'] not in valid]
+        if pending:
+            with tempfile.TemporaryDirectory(prefix='r5b-reader-') as name:
+                reader=Path(name)/'read_com'
+                subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                                str(READER),'-o',str(reader)],check=True)
+                fft=kernels(WAVEVECTORS)
+                def run(item):
+                    row,j=item
+                    parent=history_dir(root,j)
+                    compute(row,j,fresh_attempt(parent),reader,fft)
+                    return j
+                for j in bounded_jobs(pending,workers,run):
+                    result=completed(history_dir(root,j),j,WAVEVECTORS,TIMES,True)
+                    require(result is not None,'completed result failed independent readback')
+                    valid[j['history_sha256']]=result
+                    print(f"{len(valid)}/{len(jobs)} complete | {j['system_id']}/{j['replica']} "
+                          f"{result[1]['seconds']:.1f} s",flush=True)
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root,config,valid,validate_curve)
+        print(f'PASS results at {root}/results',flush=True)
+
+
+def status(root):
+    path=root/'run_manifest.json'
+    if not path.is_file():
+        print(f'No execution manifest at {root}')
+        return
+    config=read_json(path)['configuration']
+    done=0
+    for job in config['inputs']:
+        parent=history_dir(root,job)
+        result=completed(parent,job,config['q'],config['times'],False)
+        done+=bool(result)
+        label='receipt present' if result else 'pending or incomplete' if parent.exists() else 'pending'
+        print(f"{job['system_id']}/{job['replica']} {label}")
+    print(f"{done}/{len(config['inputs'])} history receipts; results: "
+          f"{'present' if (root/'results').is_dir() else 'pending'}. --execute reauthenticates completed curves.")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    modes=parser.add_mutually_exclusive_group(required=True)
+    for mode in ('check','smoke','execute','status'):
+        modes.add_argument('--'+mode,action='store_true')
+    parser.add_argument('--output',type=Path)
+    parser.add_argument('--workers',type=int,choices=range(1,9),default=2)
+    args=parser.parse_args()
+    require(not (args.smoke and args.output),'smoke uses its dedicated output directory')
+    root=(args.output or (SMOKE if args.smoke else DEFAULT)).absolute()
+    require(root.parent==DYNAMICS and root.resolve()==root and
+            root.name.startswith('com_self_scattering_detailed_q_') and
+            (not args.execute or not root.name.endswith('_smoke')),'use a new canonical detailed-q directory')
+    if args.status:
+        status(root)
+        return
+    require(shutil.which('g++') and os.access(DYNAMICS,os.W_OK|os.X_OK)
+            and (not root.exists() or (root.is_dir() and os.access(root,os.W_OK|os.X_OK))),
+            'g++ and writable canonical output are required')
+    selected,inputs,size=load_inputs(args.smoke)
+    config=configuration(inputs,args.smoke)
+    count=sum(len(j['frames']) for j in inputs)
+    print(f"{len({j['system_id'] for j in inputs})} systems, {len(inputs)} histories, {count} history frames; "
+          f"q={', '.join(WAVEVECTORS)}; {len(TIMES)} observed lags from {TIMES[0]} to {TIMES[-1]} tau")
+    print(f"{count*len(WAVEVECTORS)} q/frame correlations; COM inputs {size/1e9:.2f} GB "
+          f"per streaming pass; {args.workers} bounded workers; output {root}",flush=True)
+    if args.check:
+        if (root/'run_manifest.json').exists():
+            require(read_json(root/'run_manifest.json')['configuration']==config,
+                    'analysis configuration differs. Choose a new --output directory')
+        print('PASS lightweight preflight')
+    else:
+        execute(root,selected,config,args.workers)
+
+
+if __name__=='__main__':
+    main()

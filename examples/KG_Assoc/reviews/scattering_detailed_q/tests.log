@@ -1,0 +1,11 @@
+test_bounds_and_replica_disagreement (__main__.Tests) ... ok
+test_fft_arbitrary_q_and_collective_subtraction (__main__.Tests) ... ok
+test_interruption_leaves_queued_histories_unstarted (__main__.Tests) ... ok
+test_restart_authentication_and_incomplete_output (__main__.Tests) ... ok
+test_smoke_r5_qscan_compatibility_and_figure_regeneration (__main__.Tests) ... ok
+test_two_step_and_signed_mask (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 28.190s
+
+OK

@@ -1,0 +1,95 @@
+"""Summarize measured relaxation and publish editable figures as one result set."""
+from collections import defaultdict
+import csv
+import json
+from pathlib import Path
+import runpy
+import tempfile
+
+import numpy as np
+
+HERE=Path(__file__).resolve().parent
+OLD=runpy.run_path(str(HERE.parent/'scattering_qscan/SUMMARIZE.txt'))
+assess,bounds,mean_stats,save=(OLD[key] for key in ('assess','bounds','mean_stats','save'))
+CENTER='F04_N010_RP080'
+BASE=CENTER+'_EE08_EA04'
+SLOW=tuple(CENTER+'_'+s for s in ('EE08_EA08','EE08_EA10','EE12_EA04'))
+EMPTY=dict(mean='',sd='',se='',ci_low='',ci_high='')
+
+
+def local_decay(time,values):
+    """Five-point slope -d(log Fs)/d(log t), only with signal above 0.03."""
+    lag=np.log(np.asarray(time,dtype=float))
+    signal=np.asarray(values)
+    result=['']*len(time)
+    for i in range(2,len(time)-2):
+        section=slice(i-2,i+3)
+        if np.all(signal[section]>.03):
+            result[i]=float(-np.polyfit(lag[section],np.log(signal[section]),1)[0])
+    return result
+
+
+def summarize(grouped,times):
+    curves,relaxation,diagnostics=[],[],[]
+    for (sid,frame,q),group in sorted(grouped.items()):
+        IDs=sorted(group)
+        labels=[assess(times,group[rep]) for rep in IDs]
+        label=','.join(f'{rep}:{a}' for rep,(a,_) in zip(IDs,labels))
+        averages=np.mean([group[rep] for rep in IDs],axis=0)
+        state,cross=assess(times,averages)
+        if any(s!=state for s,_ in labels):
+            state,cross='uncertain',''
+        replica_stats=mean_stats([v for _,v in labels]) if state=='resolved' and len(IDs)==3 else EMPTY
+        key=dict(system_id=sid,frame=frame,q=q)
+        relaxation.append(dict(**key,histories=len(IDs),status=state,crossing_mean_curve=cross,
+                               **bounds(state,times),**{f'{r}_crossing':dict(zip(IDs,labels)).get(r,('',''))[1]
+                                         for r in ('r001','r002','r003')},history_status=label,
+                               **{'history_'+k:v for k,v in replica_stats.items()}))
+        slopes={rep:local_decay(times,group[rep]) for rep in IDs}
+        s_mean=local_decay(times,averages)
+        for i,t in enumerate(times):
+            point=[group[rep][i] for rep in IDs]
+            stats=mean_stats(point) if len(IDs)==3 else dict(EMPTY,mean=float(averages[i]))
+            curves.append(dict(**key,time=t,histories=len(IDs),**stats,
+                               **{rep:group[rep][i] if rep in group else ''
+                                  for rep in ('r001','r002','r003')}))
+            diagnostics.append(dict(**key,time=t,mean_curve=s_mean[i],
+                                    **{rep:slopes[rep][i] if rep in slopes else ''
+                                       for rep in ('r001','r002','r003')}))
+    return curves,relaxation,diagnostics
+
+
+def publish(root,config,valid,validate_curve):
+    import hashlib
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    bindings={h:receipt['curve_sha256'] for h,(_,receipt) in sorted(valid.items())}
+    target=root/'results'
+    if target.exists() or target.is_symlink():
+        marker=target/'complete.json'
+        if target.is_symlink() or not marker.is_file() or marker.is_symlink():
+            raise ValueError(f'preserve {target} separately before rebuilding results')
+        receipt=json.loads(marker.read_text())
+        if (receipt['history_curves']!=bindings or not all(
+                sha(target/p)==value for p,value in receipt['tables'].items()) or
+                not all((target/p).is_file() for p in receipt['figure_files'])):
+            raise ValueError(f'results differ. Rename {target} to preserve it, then resume')
+        return
+    grouped=defaultdict(lambda:defaultdict(list))
+    for job in config['inputs']:
+        attempt,_=valid[job['history_sha256']]
+        for r in validate_curve(attempt/'curve.csv',job,config['q'],config['times']):
+            grouped[job['system_id'],r['frame'],r['q']][job['replica']].append(float(r['Fs']))
+    curves,times,slopes=summarize(grouped,config['times'])
+    pending=Path(tempfile.mkdtemp(prefix='results-pending-',dir=root))
+    (pending/'diagnostics').mkdir()
+    save(pending/'curves.csv',curves)
+    save(pending/'relaxation_times.csv',times)
+    save(pending/'diagnostics/local_decay.csv',slopes)
+    runpy.run_path(str(HERE/'PLOT_FACTORY.txt'))['build'](pending,config,curves)
+    files=['curves.csv','relaxation_times.csv','diagnostics/local_decay.csv']
+    (pending/'complete.json').write_text(json.dumps(dict(history_curves=bindings,
+        tables={p:sha(pending/p) for p in files},figure_files=[
+            str(p.relative_to(pending)) for p in sorted((pending/'figures').iterdir())
+            if p.is_file() and p.suffix in ('.pdf','.png','.py')]),indent=2)+'\n')
+    pending.rename(target)

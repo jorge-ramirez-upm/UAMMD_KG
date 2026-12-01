@@ -1,0 +1,4 @@
+2 systems, 2 histories, 3 history frames; q=0.1, 0.15, 0.22, 0.333, 0.47, 0.68, 1.0, 1.5; 138 observed lags from 100 to 900000 tau
+24 q/frame correlations; COM inputs 1.59 GB per streaming pass; 2 bounded workers; output /home/jramirez/UAMMD_KG/data/analysis/dynamics/com_self_scattering_detailed_q_v1_smoke
+2/2 authenticated complete
+PASS results at /home/jramirez/UAMMD_KG/data/analysis/dynamics/com_self_scattering_detailed_q_v1_smoke/results

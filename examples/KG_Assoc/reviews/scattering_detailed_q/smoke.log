@@ -1,0 +1,30 @@
+2 systems, 2 histories, 3 history frames; q=0.1, 0.15, 0.22, 0.333, 0.47, 0.68, 1.0, 1.5; 138 observed lags from 100 to 900000 tau
+24 q/frame correlations; COM inputs 1.59 GB per streaming pass; 2 bounded workers; output /home/jramirez/UAMMD_KG/data/analysis/dynamics/com_self_scattering_detailed_q_v1_smoke
+0/2 authenticated complete
+F04_N010_RP080_NONASSOC/r001 lab q=0.1
+F04_N010_RP080_EE08_EA10/r001 lab q=0.1
+F04_N010_RP080_NONASSOC/r001 lab q=0.15
+F04_N010_RP080_EE08_EA10/r001 lab q=0.15
+F04_N010_RP080_NONASSOC/r001 lab q=0.22
+F04_N010_RP080_EE08_EA10/r001 lab q=0.22
+F04_N010_RP080_NONASSOC/r001 lab q=0.333
+F04_N010_RP080_EE08_EA10/r001 lab q=0.333
+F04_N010_RP080_NONASSOC/r001 lab q=0.47
+F04_N010_RP080_EE08_EA10/r001 lab q=0.47
+F04_N010_RP080_NONASSOC/r001 lab q=0.68
+F04_N010_RP080_EE08_EA10/r001 lab q=0.68
+F04_N010_RP080_NONASSOC/r001 lab q=1.0
+F04_N010_RP080_EE08_EA10/r001 lab q=1.0
+F04_N010_RP080_NONASSOC/r001 lab q=1.5
+F04_N010_RP080_EE08_EA10/r001 lab q=1.5
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.1
+1/2 complete | F04_N010_RP080_NONASSOC/r001 21.3 s
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.15
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.22
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.333
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.47
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=0.68
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=1.0
+F04_N010_RP080_EE08_EA10/r001 com_subtracted q=1.5
+2/2 complete | F04_N010_RP080_EE08_EA10/r001 33.1 s
+PASS results at /home/jramirez/UAMMD_KG/data/analysis/dynamics/com_self_scattering_detailed_q_v1_smoke/results

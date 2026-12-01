@@ -1,0 +1,71 @@
+"""Publish standalone, relocatable R5b figure scripts beside each PDF and PNG."""
+from pathlib import Path
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+HEADER='''"""Regenerate this figure with python3 {name}.py.
+Inputs live in ../curves.csv, ../relaxation_times.csv, and ../diagnostics/local_decay.csv.
+"""
+from pathlib import Path
+from plot_r5b import render
+
+MODE = {mode!r}
+LOG_Y = {log_y!r}
+GROUPS = {groups!r}
+Q = {qs!r}
+NOMINAL_Q = {nominal!r}
+COLORS = ('#2166ac', '#ce5b28', '#008574', '#855297', '#7d690a')
+FONT = 'DejaVu Sans'
+FONT_SIZE = 9
+LEGEND_SIZE = 7
+LINE_WIDTH = 1.4
+X_LIMITS = None
+Y_LIMITS = None
+FORMATS = ('pdf', 'png')
+DPI = 155
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def build(root,config,curves):
+    present={r['system_id'] for r in curves}
+    qs=tuple(config['q'])
+    nominal=min(qs,key=lambda q:abs(float(q)-.333))
+    center='F04_N010_RP080'
+    ea=[(center+f'_EE08_EA{a:02d}',f'Ea={a}') for a in (4,6,8,10)]
+    ee=[(center+f'_EE{e:02d}_EA04',f'Ee={e}') for e in (4,6,8,10,12)]
+    control=(center+'_NONASSOC','Control')
+    choose=lambda series:[item for item in series if item[0] in present]
+    # Strip the association suffix, preserving complete geometry identifiers.
+    geometry=sorted({sid.split('_EE')[0].removesuffix('_NONASSOC') for sid in present})
+    overview=[(g,choose([(g+'_EE08_EA04','Ee=8, Ea=4'),(g+'_NONASSOC','Control')]))
+              for g in geometry]
+    if config['mode']=='smoke':
+        overview=[(center,choose([*ea,control]))]
+    slow=choose([ea[-2],ea[-1],ee[-1]])
+    groups=[
+        ('scattering_vs_Ea','series',[('Activation series',choose([*ea,control]))]),
+        ('scattering_vs_Ee','series',[('Association energy series',choose([*ee,control]) or choose([*ea]))]),
+        ('lab_vs_com_subtracted','frames',[(label,[item]) for item in slow for _,label in [item]]),
+        ('geometry_overview','overview',[(g,series) for g,series in overview if series]),
+    ]
+    if config['mode']=='smoke':
+        groups[1]=('scattering_vs_Ee','series',[('Smoke comparison',choose([*ea,control]))])
+    folder=root/'figures'
+    folder.mkdir()
+    (folder/'plot_r5b.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+    specs=[(name+('_loglog' if log_y else '_semilog'),mode,log_y,group)
+           for name,mode,group in groups for log_y in (False,True) if group]
+    specs.extend([
+        ('relaxation_vs_q','relaxation',True,[('Ea series',choose([*ea,control])),
+                                             ('Ee series',choose([*ee,control]))]),
+        ('relaxation_shape','shape',False,[(label,[item]) for item in
+                        choose([ea[0],ea[-2],ea[-1],ee[-1],control]) for _,label in [item]]),
+    ])
+    for name,mode,log_y,group in specs:
+        script=folder/f'{name}.py'
+        script.write_text(HEADER.format(name=name,mode=mode,log_y=log_y,groups=group,qs=qs,nominal=nominal))
+        subprocess.run([sys.executable,str(script)],check=True)

@@ -1,0 +1,140 @@
+"""Plot measured R5b correlations without transforming the numerical input."""
+import csv
+import math
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def n(rows,k):
+    return np.array([float(r[k]) if r[k] else np.nan for r in rows])
+
+
+def positive(y):
+    """Use NaN gaps so positive segments never bridge a signed excursion."""
+    return np.where(y>0,y,np.nan)
+
+
+def scatter(ax,rows,cfg,series,q,compare_frames=False):
+    for i,(sid,label) in enumerate(series):
+        for frame in ('lab','com_subtracted') if compare_frames else ('lab',):
+            subset=[r for r in rows if r['system_id']==sid and r['frame']==frame and r['q']==q]
+            if not subset:
+                continue
+            t,y,lo,hi=(n(subset,k) for k in ('time','mean','ci_low','ci_high'))
+            color=cfg['COLORS'][int(frame=='com_subtracted') if compare_frames else i%len(cfg['COLORS'])]
+            if cfg['LOG_Y']:
+                y,lo,hi=map(positive,(y,lo,hi))
+            ax.plot(t,y,color=color,lw=cfg['LINE_WIDTH'],ls='--' if frame=='com_subtracted' else '-',
+                    label=frame if compare_frames else label)
+            ax.fill_between(t,lo,hi,color=color,alpha=.12)
+    ax.axhline(1/math.e,ls=':',lw=.8,color='.4')
+    if not cfg['LOG_Y']:
+        ax.axhline(0,color='.55',lw=.6)
+    ax.set(xscale='log',yscale='log' if cfg['LOG_Y'] else 'linear',xlabel='Lag time [τ]',
+           ylabel='Self correlation')
+    if series:
+        ax.legend(fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def timescale(ax,rows,cfg,series):
+    for i,(sid,label) in enumerate(series):
+        data=[r for r in rows if r['system_id']==sid and r['frame']=='lab']
+        data.sort(key=lambda r:float(r['q']))
+        color=cfg['COLORS'][i%len(cfg['COLORS'])]
+        ax.plot(n(data,'q'),n(data,'crossing_mean_curve'),marker='o',ms=4,color=color,label=label)
+        for r in data:
+            q=float(r['q'])
+            if r['status'] in ('too_fast','too_slow'):
+                field,marker=('upper_bound','v') if r['status']=='too_fast' else ('lower_bound','^')
+                ax.scatter(q,float(r[field]),marker=marker,facecolors='none',edgecolors=color)
+            elif r['status']=='uncertain':
+                ax.plot(q,.04,marker='x',color=color,transform=ax.get_xaxis_transform())
+            elif r['history_ci_low'] and float(r['history_ci_low'])>0:
+                ax.vlines(q,float(r['history_ci_low']),float(r['history_ci_high']),color=color,alpha=.45)
+    ax.set(xscale='log',yscale='log',xlabel='q [σ⁻¹]',ylabel='1/e time or bound [τ]',ylim=(65,2e6))
+    if series:
+        ax.legend(frameon=False,fontsize=cfg['LEGEND_SIZE'])
+
+
+def shape(axes,curves,diagnostics,cfg,title,series):
+    q=cfg['NOMINAL_Q']
+    sid=series[0][0]
+    for ax,log in zip(axes[:2],(False,True)):
+        scatter(ax,curves,dict(cfg,LOG_Y=log),series,q)
+    axes[0].set_title(f'{title} · {q} σ⁻¹')
+    for frame,label in (('lab','lab'),('com_subtracted','com_subtracted')):
+        subset=[r for r in diagnostics if r['system_id']==sid and r['frame']==frame and r['q']==q]
+        if subset:
+            t=n(subset,'time')
+            color=cfg['COLORS'][int(frame=='com_subtracted')]
+            axes[2].plot(t,n(subset,'mean_curve'),label=label,color=color)
+            for rep in ('r001','r002','r003'):
+                axes[2].plot(t,n(subset,rep),color=color,alpha=.25,lw=.7)
+    axes[2].axhline(0,color='.5',lw=.6)
+    axes[2].set(xscale='log',xlabel='Lag time [τ]',ylabel='Local log-decay slope')
+    axes[2].legend(frameon=False,fontsize=cfg['LEGEND_SIZE'])
+
+
+def render(script,cfg):
+    plt.rcParams.update({'font.family':cfg['FONT'],'font.size':cfg['FONT_SIZE'],'pdf.fonttype':42})
+    root=script.parent.parent
+    mode,groups,qs=cfg['MODE'],cfg['GROUPS'],cfg['Q']
+    curves=read(root/'curves.csv') if mode!='relaxation' else None
+    if mode=='series':
+        ncol=min(4,len(qs))
+        nrow=math.ceil(len(qs)/ncol)
+    elif mode=='frames':
+        ncol=min(4,len(qs))
+        nrow=math.ceil(len(qs)*len(groups)/ncol)
+    elif mode=='shape':
+        ncol,nrow=3,len(groups)
+    else:
+        ncol=min(4,len(groups))
+        nrow=math.ceil(len(groups)/ncol)
+    fig,axes=plt.subplots(nrow,ncol,squeeze=False,layout='constrained',
+                          figsize=(min(20,ncol*3.65),nrow*2.7+.55))
+    if mode=='shape':
+        diagnostics=read(root/'diagnostics/local_decay.csv')
+        for ax,(title,series) in zip(axes,groups):
+            shape(ax,curves,diagnostics,cfg,title,series)
+        note='Five-lag log slopes use Fs > 0.03. Pale curves are individual histories.'
+    elif mode in ('series','frames'):
+        panels=[(f'{title} · q={q}',series,q) for title,series in groups for q in qs]
+        for ax,(title,series,q) in zip(axes.flat,panels):
+            scatter(ax,curves,cfg,series,q,mode=='frames')
+            ax.set_title(title)
+        for ax in list(axes.flat)[len(panels):]:
+            ax.set_visible(False)
+        note='Shading: nominal 95% history intervals when three histories are available.'
+    else:
+        relaxation=read(root/'relaxation_times.csv') if mode=='relaxation' else None
+        for ax,(title,series) in zip(axes.flat,groups):
+            if relaxation is not None:
+                timescale(ax,relaxation,cfg,series)
+            else:
+                scatter(ax,curves,cfg,series,cfg['NOMINAL_Q'])
+            ax.set_title(title)
+        for ax in list(axes.flat)[len(groups):]:
+            ax.set_visible(False)
+        note=('Open triangles: resolution bounds. Crosses: uncertain with no bound.' if relaxation is not None
+              else f"Laboratory-frame comparison at q={cfg['NOMINAL_Q']} σ⁻¹")
+    if mode!='relaxation' and cfg['LOG_Y']:
+        note+=' Nonpositive estimates leave gaps.'
+    for ax in axes.flat:
+        ax.grid(alpha=.15)
+        if cfg['X_LIMITS']:
+            ax.set_xlim(cfg['X_LIMITS'])
+        if cfg['Y_LIMITS']:
+            ax.set_ylim(cfg['Y_LIMITS'])
+    fig.supxlabel(note,fontsize=8)
+    for ext in cfg['FORMATS']:
+        meta={'CreationDate':None,'ModDate':None} if ext=='pdf' else None
+        fig.savefig(script.with_suffix('.'+ext),dpi=cfg['DPI'],metadata=meta)
+    plt.close(fig)
