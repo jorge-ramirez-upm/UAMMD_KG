@@ -1,0 +1,23 @@
+{
+  "starting_git_sha": "9954cebbd1fb4b21de6d6e2206501abf7e64f4de",
+  "trajectories": 69,
+  "com_frames_per_history": 10000,
+  "com_stride_tau": 100,
+  "late_fit_window": [
+    100000,
+    400000
+  ],
+  "r3_component_sha256": "4fc60cedf4d1ea417baadaa4921cd00649dd4a7398644e4757639e2924ffc502",
+  "r3_history_sha256": "5327321b5c14cfb6ed5643121250b8dbfd051e1ace970c010e85c35011efc238",
+  "inputs_sha256": "34cfdea30538645308aac42715d26f9d734fb6c3e100b7635279bb00952c88e5",
+  "source_sha256": {
+    "CLUSTERS.txt": "61ee68e6130c1e4588b48139d1a8a22c8b889371a24d03c0a0cd08ba77af85c9",
+    "FIGURES.txt": "b3bb84dc7ea02fda9d839f9c24af88bb7e47868dd2225b338b043701bf74fee4",
+    "MSD.txt": "896f0701262bf9236d18e9a9aa3709ebe191c2215e47f7389af661f6b688869d",
+    "PLOT.txt": "f45e613ef83c9f7c9f9418b87c0c1fe8dc77b7697c516a8f80139c0abacb4077",
+    "READ_COM.txt": "1606cb3118ecc3c938eb707e5458fde8bb29ca7bd24ed1af239211f37b682bb4",
+    "READ_MAX.txt": "a0b37def8b510c76fb71ef8cb4631d1695ae7eb76c1def1bc7896456dce678b7",
+    "TEST.txt": "b1f418c131c1c33c366e96d2494fe8d8fd0253db908b289ad252abff50197026",
+    "TRANSPORT.txt": "498df3c30ff18e9ee3b0fddf6eeec70db9f50e91124b24afa3783c805d881598"
+  }
+}

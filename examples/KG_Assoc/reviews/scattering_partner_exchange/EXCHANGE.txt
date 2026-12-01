@@ -1,0 +1,107 @@
+"""Measure incident sticker-partner persistence from complete ordered events."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+
+HERE=Path(__file__).resolve().parent
+R3=runpy.run_path(str(HERE.parent/'bond_network_rheology/ANALYZE.txt'))
+DATA=R3['DATA']
+OUT=DATA/'analysis/dynamics/partner_persistence_v1'
+table,save,need=(R3[k] for k in ('table','save','need'))
+
+
+def run(task):
+    row, continuous, scanner, scratch=task
+    sid,rep=row['system_id'],row['replica']
+    source=DATA/row['canonical_directory']
+    need(source.resolve()==Path(row['original_directory']),'canonical association target changed')
+    pinned={}
+    receipt=source/'validated.json'
+    R3['pin'](receipt,row['receipt_sha256'],pinned)
+    record=json.loads(receipt.read_bytes())
+    need(record['identity']['history_sha256']==row['history_sha256'],'association history differs')
+    expected=json.loads(row['output_sha256'])
+    for name in ('run.events','run.final_associations'):
+        path=source/name
+        need(record['output_sha256'][str(path.resolve())]==expected[name],'receipt payload binding differs')
+        R3['pin'](path,expected[name],pinned)
+    state=Path(row['production_initialization'])
+    initial=Path(row['e2_parent_prefix']+'.assoc_restart')
+    R3['pin'](state,row['initialization_sha256'],pinned)
+    R3['pin'](initial,row['e2_associations_sha256'],pinned)
+    geometry=R3['read_system'](state,2)
+    with (source/'run.events').open() as stream:
+        headers=[next(stream) for _ in range(3)]
+    settings=dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+    settings.update(start_step=int(settings['start_step']),dt=float(settings['dt']),
+                    initial_state_seed=int(settings['initial_state_seed']))
+    need(settings['start_step']==int(row['start_step']) and settings['dt']==.01 and
+         settings['Nevery']=='100','chemistry cadence differs')
+    pairs=R3['read_restart'](initial,geometry,settings)
+    stickers=geometry['stickers']
+    mapping=scratch/f'{sid}_{rep}.map'
+    with mapping.open('x') as out:
+        out.write(f"{row['start_step']} {row['end_step']} {max(stickers)} {len(stickers)} {len(pairs)}\n")
+        for a in sorted(stickers):
+            out.write(f"{a} {geometry['atom_to_star'][a]}\n")
+        for a,b in sorted(pairs):
+            out.write(f'{a} {b}\n')
+    raw=subprocess.check_output([str(scanner),str(mapping),str(source/'run.events'),
+                                 str(source/'run.final_associations')],text=True).splitlines()
+    need(all(R3['signature'](p)==sig for p,sig in pinned.items()),'association input changed')
+    histogram=[tuple(map(int,line.split(',')[1:])) for line in raw[:-1]]
+    (creates,breaks,changes,right,right_unbound,left_changed,left_remaining,never_seen,
+     repeats,all_repeats,same_star,new_star,intra,final)=map(int,raw[-1].split(',')[1:])
+    need(creates==int(continuous['creations']) and breaks==int(continuous['breaks']) and
+         final==int(continuous['right_censored'])+int(continuous['initial_still_active']),
+         'R3 event accounting differs')
+    need(sum(f for _,f,_ in histogram)==changes and sum(c for _,_,c in histogram)==right,
+         'partner lifetime histogram accounting differs')
+    survival, median, one_e, restricted=R3['survival'](histogram)
+    # Expanding the break denominator into sticker endpoints preserves the
+    # asymmetric histories of the two ends of each original bond.
+    identity=dict(system_id=sid,replica=rep)
+    summary=dict(**identity,renormalized_1e=one_e,renormalized_median=median,
+                 renormalized_rmst_250000=restricted,continuous_1e=float(continuous['lifetime_1e']),
+                 lifetime_ratio=one_e/float(continuous['lifetime_1e']) if one_e!='' else '',
+                 complete=changes,right_censored=right,right_censored_unbound=right_unbound,
+                 left_replaced=left_changed,left_remaining=left_remaining,never_observed_bound=never_seen,
+                 complete_rebindings=repeats,all_endpoint_rebindings=all_repeats,
+                 completed_episode_endpoint_breaks=repeats+changes,
+                 rebinding_fraction_completed=repeats/(repeats+changes),
+                 next_attachment_rebinding_fraction=all_repeats/(all_repeats+changes+left_changed),
+                 same_neighbor_sticker_changes=same_star,new_neighbor_sticker_changes=new_star,
+                 changes_with_intrabond=intra)
+    print(sid,rep,'PASS',flush=True)
+    return summary,[dict(**identity,life=t,survival=s,at_risk=n,failures=f,censored=c)
+                    for t,s,n,f,c in survival]
+
+
+def main():
+    need(not OUT.exists() and not OUT.is_symlink() and OUT.parent.resolve()==OUT.parent,
+         'use a fresh canonical partner output')
+    old=DATA/'analysis/dynamics/bond_kinetics_v1'
+    histories={(r['system_id'],r['replica']):r for r in table(old/'history.csv')}
+    manifest=table(DATA/'manifests/trajectories.csv')
+    need(manifest==table(old/'input_manifest.csv'),'R3 manifest differs')
+    with TemporaryDirectory(prefix='kg-r5-events-') as name, ThreadPoolExecutor(max_workers=4) as pool:
+        scratch=Path(name)
+        binary=scratch/'exchange'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        '-I',str(HERE.parent/'bond_network_rheology'),str(HERE/'EXCHANGE_SCAN.txt'),
+                        '-o',str(binary)],check=True)
+        results=list(pool.map(run,[(r,histories[r['system_id'],r['replica']],binary,scratch)
+                                   for r in manifest if r['category']=='associating']))
+    need(len(results)==45,'associating history count differs')
+    OUT.mkdir()
+    save(OUT/'history.csv',[r for r,_ in results])
+    save(OUT/'systems.csv',R3['summarize']([r for r,_ in results]))
+    save(OUT/'survival.csv',[r for _,rows in results for r in rows])
+    print('PASS 45 authenticated event histories and partner-persistence estimates')
+
+
+if __name__=='__main__':
+    main()

@@ -57,15 +57,25 @@ def read_parent(entry):
     metadata, pairs = analysis.restart.read_metadata(parent['prefix'] + '.assoc_restart')
     expected = dict(entry['physics'], Ea=entry['parent_Ea'])
     check_physics(metadata, expected)
+    parent_seed = entry['chemistry_seed']
+    if 'lineage' in entry:
+        import kg_assoc_e2_transfer as transfer
+        if entry['lineage']['mode'] in ('Ea_24M_extension_v1', 'Ea_reviewed_extension_v2'):
+            import kg_assoc_e2 as e2
+            extension = e2.extension_module(dict(lineage_mode=entry['lineage']['mode']))
+            extension.validate_lineage(entry, metadata, pairs)
+        else:
+            transfer.validate_lineage(entry, metadata, pairs)
+        parent_seed = entry['lineage']['parent_chemistry_seed']
     require(int(metadata['completed_steps']) == entry['start_step'] and
-            int(metadata['seed']) == entry['chemistry_seed'], 'parent step/chemistry seed mismatch')
+            int(metadata['seed']) == parent_seed, 'parent step/chemistry seed mismatch')
     initial = dict(pairs=pairs, creations=int(metadata['creations']), breaks=int(metadata['breaks']))
     require(initial['creations'] >= initial['breaks'] >= 0 and
             initial['creations'] - initial['breaks'] == len(pairs), 'parent counters invalid')
     # Uses the same strict stable-ID, reciprocal valence-one reader as event analysis.
     analysis.dynamics.read_restart(parent['prefix'] + '.assoc_restart', system,
                                   dict(start_step=entry['start_step'],
-                                       seed=entry['chemistry_seed'], dt=entry['physics']['dt']))
+                                       seed=parent_seed, dt=entry['physics']['dt']))
     data = campaign.parse_lammps_data(path)
     require(all(analysis.restart.distance(data['positions'][a], data['positions'][b],
                                          data['bounds']) < entry['physics']['R0']
@@ -113,6 +123,12 @@ def diagnostic_steps(start, end, cadence=1000):
 
 
 def validate(entry, oracle=False):
+    # Ordinary 16M Ea transfers retain every smoke diagnostic; callers cannot disable them.
+    oracle = oracle or (bool(entry.get('lineage')) and
+                        entry['end_step'] - entry['start_step'] == 16000000)
+    if entry.get('lineage', {}).get('mode') in ('Ea_24M_extension_v1', 'Ea_reviewed_extension_v2'):
+        # A caller cannot disable either readback or the oracle for an extension.
+        oracle = True
     prefix = Path(entry['output_prefix'])
     for suffix in OUTPUTS:
         require(Path(str(prefix) + suffix).is_file(), 'missing E2 output: ' + suffix)
@@ -122,6 +138,16 @@ def validate(entry, oracle=False):
     dt, every = expected['dt'], expected['Nevery']
     metadata, rows = analysis.stationarity.read_state(str(prefix) + '.state')
     check_physics(metadata, expected, state=True)
+    if 'lineage' in entry:
+        lineage = entry['lineage']
+        expected_lineage = dict(lineage_mode=lineage['mode'], branch_id=lineage['branch_id'],
+            parent_chemistry_seed=lineage['parent_chemistry_seed'],
+            reference_control=int(lineage['reference_control']),
+            branch_origin_step=lineage['branch_origin_step'],
+            parent_creations=lineage['parent_creations'], parent_breaks=lineage['parent_breaks'],
+            branch_age_start=0, bitwise_md_continuation=0)
+        for key, value in expected_lineage.items():
+            require(str(metadata.get(key)) == str(value), 'derived metadata mismatch: ' + key)
     geometry = campaign.expected_geometry(entry['system'])
     for key, value in dict(seed=entry['chemistry_seed'], md_seed=entry['md_seed'],
                            start_step=start, total_requested_steps=end, diagnostic_every=1000,
@@ -154,6 +180,12 @@ def validate(entry, oracle=False):
                 (key != 'input_file' and float(event_metadata[key]) == float(metadata[key])),
                 'event provenance mismatch: ' + key)
     check_physics(event_metadata, expected, state=True)
+    for key in ('validation_diagnostics_version', 'initial_device_readback_required'):
+        if key in metadata:
+            require(event_metadata.get(key) == metadata[key], 'device evidence metadata differs')
+    if 'lineage' in entry:
+        require(all(event_metadata.get(key) == metadata.get(key) for key in expected_lineage),
+                'derived event/state lineage differs')
     require(all(start < step <= end and step % every == 0 for step, _, _ in events),
             'event outside absolute chemistry cadence')
     active, event_rows = analysis.replay(rows, events, system, network=True, initial=initial)
@@ -219,6 +251,19 @@ def validate(entry, oracle=False):
     require(seed_line in log, 'effective MD stream mismatch')
     for field, value in (('Temperature', '1.000000'), ('Time step', '0.010000'), ('Friction', '0.500000')):
         require(f'[VerletNVT::GronbechJensen] {field}: {value}' in log, 'runtime NVT mismatch')
+    device_readback = None
+    if oracle and 'lineage' in entry:
+        build = campaign.load_json(Path(entry['command'][0]).parent / 'manifest.json')
+        modern = any(Path(name).name == 'kg_assoc_validation_evidence.cuh'
+                     for name in build.get('source_sha256', {}))
+        if modern or 'validation_diagnostics_version' in metadata:
+            require(metadata.get('validation_diagnostics_version') == '1' and
+                    metadata.get('initial_device_readback_required') == '1',
+                    'initial device evidence declaration absent')
+            import kg_assoc_e2_readback
+            device_readback = kg_assoc_e2_readback.check(
+                str(prefix) + '.initial_device_validation.tsv', entry,
+                campaign.parse_lammps_data(entry['parent']['snapshot']), initial['pairs'])
     if oracle:
         lines = Path(str(prefix) + '.candidate_validation.tsv').read_text().splitlines()
         require(lines[0] == '# step candidates oracle_verified_active_candidates', 'oracle header mismatch')
@@ -228,6 +273,7 @@ def validate(entry, oracle=False):
                 sum(line[1] for line in checks) == int(metadata['candidate_sticker_pairs']),
                 'incomplete oracle sweeps')
     return rows, event_rows, dict(numerical_status='valid', scientific_status='review_required',
+                                 **({'initial_device_readback': device_readback} if device_readback else {}),
                                  samples=len(rows), accepted_events=len(events), final_bonds=len(active),
                                  oracle_sweeps=sweeps if oracle else 0,
                                  output_sha256={suffix: campaign.sha256(Path(str(prefix) + suffix))

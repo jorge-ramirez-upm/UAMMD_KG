@@ -1,0 +1,78 @@
+"""Focused CPU checks for event semantics, censoring and figure regeneration."""
+import math
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE/'ANALYZE.txt'))
+C = runpy.run_path(str(HERE/'COMPARE.txt'))
+V = runpy.run_path(str(HERE/'VERIFY_R2.txt'))
+
+
+class Checks(unittest.TestCase):
+    def test_censoring(self):
+        rows, median, one_e, restricted = A['survival']([(1,1,0),(3,1,1)],horizon=3)
+        self.assertEqual([(t,r,b,c) for t,_,r,b,c in rows],[(0,3,0,0),(1,3,1,0),(3,2,1,1)])
+        self.assertAlmostEqual(rows[1][1],2/3)
+        self.assertAlmostEqual(rows[2][1],1/3)
+        self.assertEqual((median,one_e),(3,3))
+        self.assertAlmostEqual(restricted,7/3)
+        self.assertEqual(A['survival']([(1,0,2)],horizon=3)[-1],'')
+        self.assertEqual(A['survival']([(1,2,0)],horizon=3)[-1],1.)
+
+    def test_reconstruction_and_parallel_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            binary=root/'scanner'
+            subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-x','c++',
+                            str(HERE/'SCAN.txt'),'-o',str(binary)],check=True)
+            paths = [root/name for name in ('map','events','topology','final')]
+            paths[0].write_text('0 10000 6 3 6 1\n1 1\n2 1\n3 2\n4 2\n5 3\n6 3\n1 3\n')
+            paths[1].write_text('100 1 B 1 3 1 2\n200 2 C 1 3 1 2\n300 3 B 1 3 1 2\n'
+                                '400 4 C 1 2 1 1\n500 5 C 3 5 2 3\n600 6 C 4 6 2 3\n')
+            pairs = '1 2 1 1\n3 5 2 3\n4 6 2 3\n'
+            paths[2].write_text('FRAME 10000 100 3\n'+pairs)
+            paths[3].write_text(pairs)
+            argv = [str(binary),*map(str,paths)]
+            lines = subprocess.check_output(argv,text=True).splitlines()
+            self.assertIn('F,10000,3,1,2,1,0,2,2,1',lines)
+            self.assertIn('S,1,4,2,1,0,28700,3,1,6',lines)
+            self.assertIn('R,1,2,1',lines)
+            self.assertIn('L,1,1,0',lines)
+            self.assertIn('L,94,0,1',lines)
+            paths[2].write_text('FRAME 10000 100 3\n'+pairs.replace('3 5 2 3','3 6 2 3'))
+            self.assertNotEqual(subprocess.run(argv,capture_output=True).returncode,0)
+
+    def test_threshold_and_terminal_model(self):
+        values=[dict(time='102.4',mean='.02'),dict(time='200',mean='0')]
+        self.assertAlmostEqual(C['crossing'](values,'mean'),151.2)
+        grid=[1.,2.,4.,8.]
+        g=[2*math.exp(-t/3) for t in grid]
+        self.assertAlmostEqual(V['alternative'](grid,g,10,4,beta=1)['tail'],6*math.exp(-4/3))
+
+    def test_editable_figures(self):
+        output=A['DYNAMICS']
+        figures=output/'figures'
+        entries={p.stem for p in figures.glob('*.py')}-{'plot_r3'}
+        self.assertEqual(len(entries),4)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name in ('comparison.csv','central_survival.csv'):
+                shutil.copyfile(output/name,root/name)
+            shutil.copytree(figures,root/'figures',ignore=shutil.ignore_patterns('*.pdf','*.png','__pycache__'))
+            for ext in ('pdf','png'):
+                self.assertEqual(entries,{p.stem for p in figures.glob('*.'+ext)})
+            for name in sorted(entries):
+                subprocess.run([sys.executable,name+'.py'],cwd=root/'figures',check=True)
+                for ext in ('pdf','png'):
+                    path=f'{name}.{ext}'
+                    self.assertEqual((figures/path).read_bytes(),(root/'figures'/path).read_bytes(),path)
+
+
+if __name__=='__main__':
+    unittest.main(verbosity=2)

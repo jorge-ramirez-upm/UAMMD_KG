@@ -1,0 +1,32 @@
+{
+  "starting_git_sha": "fbc00511a14b5b821381652fbf143b0adeeb3697",
+  "input_manifest_sha256": "c3168dfde8f5478a29aa029028f8c007bd0b2c5dc836237054577034a699b757",
+  "laboratory_histories": 69,
+  "relative_histories": 9,
+  "event_histories": 45,
+  "shell_harmonics": [
+    1,
+    2,
+    4
+  ],
+  "COM_grid_tau": 100,
+  "chemistry_grid_tau": 1,
+  "last_scattering_lag_tau": 900000,
+  "source_sha256": {
+    "EXCHANGE.txt": "448e39cd947eb2a3083e94c535bcbe238fd3f20bcc33e21bf1ce4f290271ab23",
+    "EXCHANGE_SCAN.txt": "f9c7e0ad922929bfe3cd9cd5170b1d6fbbbf492c124e76b02b34c1382a0bbb0b",
+    "FIGURES.txt": "7cbfef3efe4e73f3133f2bb687e2596217364f4e083d2f46029a4e618738d02b",
+    "PLOT.txt": "71119f590dfc10f375037aefa13425f9eec211cdbaaa3adeb3046e6d58a7bbf7",
+    "SCATTER.txt": "7b6cee8ed8d057ae7eac8353ff4f50233e577919aa9718e30cc3f51431d6219d",
+    "SUMMARIZE.txt": "24a779f4ee843b93697ec052a79b2d6c860eaf7d22b42bf9128ccbdd40e67750",
+    "TEST.txt": "fb70257597acf9bf85953f17610f73937678dcee3515db8045370fd887697ec0"
+  },
+  "previous_derived_inputs": {
+    "dynamics/com_transport_v1/inputs.csv": "34cfdea30538645308aac42715d26f9d734fb6c3e100b7635279bb00952c88e5",
+    "dynamics/com_transport_v1/system_metrics.csv": "d0614ead9726c6f0941b4c49d630ffca808076a51c270b6d2ae29117c35e9f56",
+    "dynamics/bond_kinetics_v1/history.csv": "81201c010d9e8ad4114e74c6298b46636dfa4065faae02924512f2015c2867b9",
+    "dynamics/bond_kinetics_v1/central_survival.csv": "d5af2506048c1fa1aed18752e0fa8b0e97c05d47ada0988934d187c38d2e2a66",
+    "dynamics/bond_kinetics_v1/comparison.csv": "bd0b44c22b166537ce730640e1911dea130206489e2e475e0e98004bd64df1e9",
+    "rheology/green_kubo_v1/viscosity.csv": "64f3d71538b7288985f1bbdebf14fe947861b2d19d6f333ba1b869db37147c7f"
+  }
+}

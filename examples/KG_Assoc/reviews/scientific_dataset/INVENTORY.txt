@@ -1,0 +1,201 @@
+"""Generate compact manifests from the two authenticated closure inventories."""
+import csv
+import json
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+REVIEWS = Path('examples/KG_Assoc/reviews').resolve()
+DATA = REVIEWS.parent / 'kg_assoc_100m'
+sys.path.insert(0, str(REVIEWS.parent / 'campaign'))
+import kg_assoc_campaign as campaign
+
+
+def read(path):
+    return json.loads(Path(path).read_text())
+
+
+def digest(path):
+    return campaign.sha256(Path(path))
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def csv_write(path, rows):
+    with path.open('x', newline='') as stream:
+        writer = csv.DictWriter(stream, list(rows[0]), lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def closure_log(name, count):
+    text = (HERE / name).read_text()
+    if name == 'nonassociating.log':
+        summary = text.splitlines()[-1]
+    else:
+        # The published associating audit ends with an indented JSON summary.
+        summary = text[text.rindex('\n{\n') + 1:]
+    footer = json.loads(summary)
+    require(footer['status'] == 'PASS' and footer['validated_histories'] == count, name)
+    return text
+
+
+def collect(out):
+    out = out.resolve()
+    require(out != DATA and DATA not in out.parents and out.parent != DATA,
+            'output must be outside the authenticated dataset')
+    require(not out.exists(),
+            'use a fresh inventory destination')
+    controls = closure_log('nonassociating.log', 24)
+    closure_log('associating.log', 45)
+    for filename, prefix in (
+        ('control_checks.log', 'PASS 24'),
+        ('associating_checks.log', 'PASS 240'),
+    ):
+        require((HERE / filename).read_text().splitlines()[-1].startswith(prefix),
+                f'missing replay evidence: {filename}')
+    control_records = [json.loads(line) for line in controls.splitlines()
+                       if line.startswith('{"numerical"')]
+    control_receipts = {row['receipt']: row for row in control_records}
+    require(len(control_records) == len(control_receipts) == 24, 'control audit rows differ')
+    old = REVIEWS / 'production_closure_20261119'
+    seal = read(old / 'DOSSIER.sha256')
+    for name in ('production.csv', 'pairing.log'):
+        require(digest(old / name) == seal[f'{old.name}/{name}'], name)
+    pair = {(r['system'], r['replica']): r for r in read(old / 'pairing.log')}
+    with (old / 'production.csv').open() as stream:
+        previous = {(r['system'], int(r['replica'])): r for r in csv.DictReader(stream)}
+    activation = REVIEWS / 'production_activation_20261026'
+    controls_activation = REVIEWS / 'nonassoc_activation_20261119'
+    qualification = REVIEWS / 'e1_qualification_20261119'
+    plans = {True: activation / 'EXECUTION_PLAN.log',
+             False: REVIEWS / 'nonassoc_preparation_20261119/plan.log'}
+    systems = {}
+    trajectories = []
+    evidence = []
+    for section, name, target in (
+        ('equilibration', 'E1-acceptances', qualification / 'acceptances'),
+        ('equilibration', 'E1-qualification.md', qualification / 'README.md'),
+        ('equilibration', 'E1-stationarity-audit', DATA / 'aggregate/e1/audit_20261010T154908Z_v1'),
+        ('equilibration', 'E2-acceptances', DATA / 'banks/e2_acceptance'),
+        ('validation', 'associating-compatibility', REVIEWS / 'production_gpu_compatibility_closure_20261023'),
+        ('validation', 'nonassociating-compatibility.md', controls_activation / 'README.md'),
+        ('validation', 'control-compatibility-reconciliation', REVIEWS / 'nonassoc_compatibility_repair_20261119'),
+        ('production', 'associating-activation', activation),
+        ('production', 'nonassociating-activation', controls_activation),
+        ('production', 'associating-closure', old),
+        ('production', 'combined-closure.md', HERE / 'CLOSURE.md'),
+        ('production', 'preservation.md', HERE / 'PRESERVATION.md'),
+    ):
+        evidence.append(dict(name=name, category=section, original_path=str(target),
+                             canonical_path=f'evidence/{section}/{name}'))
+    catalog = {s['system_id']: s for s in campaign.campaign_systems()}
+    for associated, plan_path in plans.items():
+        plan = read(plan_path)
+        plan_hash = digest(plan_path)
+        category = 'associating' if associated else 'nonassociating'
+        for h in plan['histories']:
+            sid, r = h['system'], h['replica']
+            replica = f'r{r:03d}'
+            system = catalog[sid]
+            geometry = campaign.geometry_id(system)
+            canonical = f'production/{category}/{sid if associated else geometry}'
+            systems[sid] = dict(system_id=sid, category=category, geometry=geometry,
+                                functionality=system['f'], arm_length=system['N'],
+                                polymer_density=system['rho_p'], total_density=system['total_bead_density'],
+                                Ee=system['Ee'], Ea=system['Ea'], nu0=system['nu0'] if associated else 0,
+                                Nevery=system['Nevery'] if associated else '',
+                                r_assoc=system['r_assoc'] if associated else '',
+                                temperature=system['temperature'], timestep=system['dt'],
+                                expected_replicas=3, canonical_system_directory=canonical)
+            e1_acceptance = qualification / 'acceptances' / f'{geometry}.log'
+            accepted = read(e1_acceptance)
+            e1 = accepted['families'][r - 1]
+            parent = h['accepted_parent']
+            require(e1['replica'] == r and e1['preparation_seed'] == 12000 + r, sid)
+            if associated:
+                ancestry = pair[sid, r]
+                require(e1['state'] == ancestry['e1'] and
+                        e1['state_sha256'] == ancestry['e1_sha256'], sid)
+                e2 = parent['prefix']
+                init = e2 + '.restart.lammpsdat'
+            else:
+                require(e1 == parent and h['acceptance_sha256'] == digest(e1_acceptance), sid)
+                e2 = ''
+                init = e1['state']
+            command = e1['preparation_command']['command']
+            initial = command[command.index('--input') + 1]
+            directory = Path(h['output_prefix']).parent
+            receipt_path = directory / 'validated.json'
+            receipt_hash = digest(receipt_path)
+            receipt = read(receipt_path)
+            numerical = receipt['numerical']
+            if associated:
+                require(receipt_hash == previous[sid, r]['receipt_sha256'], str(directory))
+            else:
+                require(control_receipts[str(receipt_path)]['numerical'] == numerical, str(directory))
+            require(receipt['status'] == 'independently_validated' and
+                    receipt['identity']['history_sha256'] == h['history_sha256'] and
+                    numerical['endpoint']['status'] == 'valid', str(directory))
+            approval = Path(h['approval']) if associated else (
+                controls_activation / 'approvals' / f'{sid}_{replica}.log')
+            outputs = {Path(p).name: sha for p, sha in receipt['output_sha256'].items()}
+            failed = e1['registered_failed_attempt']
+            limitations = accepted['shared_limits'] + [accepted['qualification']]
+            if associated:
+                limitations.append(parent['qualification'])
+            trajectories.append(dict(
+                system_id=sid, category=category, replica=replica, campaign=plan['campaign'],
+                e1_family=f'{geometry}/{replica}', e1_parent=e1['state'],
+                e1_sha256=e1['state_sha256'], e1_acceptance=str(e1_acceptance),
+                registered_failed_e1_attempt=json.dumps(failed, sort_keys=True) if failed else '',
+                initial_configuration=initial, initial_configuration_sha256=e1['input_sha256_at_review'],
+                e2_parent_prefix=e2, e2_associations_sha256=parent.get('chemistry_sha256', ''),
+                e2_acceptance=parent.get('acceptance', ''), e2_acceptance_sha256=parent.get('acceptance_sha256', ''),
+                e2_lineage=';'.join(ancestry['lineage']) if associated else '',
+                production_initialization=init, initialization_sha256=parent.get('snapshot_sha256', e1['state_sha256']),
+                original_directory=str(directory), canonical_directory=f'{canonical}/{replica}',
+                production_steps=h['steps'], start_step=h['start_step'], end_step=h['end_step'],
+                timestep=system['dt'], completion='uninterrupted_complete', numerical_validation='valid',
+                stress_samples=numerical['stress_samples'], lag_bins=numerical['lag_bins'],
+                chemistry=json.dumps(numerical['chemistry_trace'], sort_keys=True),
+                scientific_qualification=' '.join(limitations), receipt=str(receipt_path),
+                receipt_sha256=receipt_hash, history_sha256=h['history_sha256'],
+                acceptance_sha256=digest(e1_acceptance),
+                md_seed=h['md_seed'], effective_md_seed=h['effective_md_seed'],
+                chemistry_seed=h['chemistry_seed'],
+                executable_sha256=json.dumps(h['executable_sha256'], sort_keys=True),
+                approval=str(approval), approval_sha256=digest(approval),
+                activation_plan=str(plan_path), plan_sha256=plan_hash,
+                build_git_sha=(h['build'] if associated else plan['build'])['historical_git_sha'],
+                command=json.dumps(h['command']), output_sha256=json.dumps(outputs, sort_keys=True),
+                output_bytes=sum((directory / p).stat().st_size for p in outputs)))
+    ordered = sorted(trajectories, key=lambda x: (x['category'], x['system_id'], x['replica']))
+    for category, sealpath in (
+        ('associating', REVIEWS / 'production_gpu_compatibility_closure_20261023/COMPLETED_OUTPUTS.sha256'),
+        ('nonassociating', controls_activation / 'COMPATIBILITY.sha256'),
+    ):
+        dirs = {Path(p).parent for p in read(sealpath) if p.endswith('/run.complete.json')}
+        require(len(dirs) == (15 if category == 'associating' else 9), 'compatibility scope differs')
+        for directory in sorted(dirs):
+            sid = directory.parent.parent.name
+            name = systems[sid]['geometry'] if category == 'nonassociating' else sid
+            evidence.append(dict(name=f'{name}/{directory.name}', category='compatibility',
+                                 original_path=str(directory),
+                                 canonical_path=f'compatibility/{category}/{name}/{directory.name}'))
+    out.mkdir(exist_ok=False)
+    csv_write(out / 'systems.csv', [systems[sid] for sid in sorted(systems)])
+    csv_write(out / 'trajectories.csv', ordered)
+    csv_write(out / 'evidence.csv', evidence)
+    columns = ('system_id', 'replica', 'e1_family', 'e1_sha256', 'production_steps',
+               'end_step', 'stress_samples', 'lag_bins', 'chemistry', 'numerical_validation',
+               'output_bytes', 'md_seed', 'effective_md_seed', 'receipt_sha256', 'receipt')
+    csv_write(out / 'nonassociating.csv', [{key: row[key] for key in columns}
+              for row in ordered if row['category'] == 'nonassociating'])
+
+
+if __name__ == '__main__':
+    collect(Path(sys.argv[1]))

@@ -1,0 +1,253 @@
+"""Authenticate inputs and compute the signed exploratory_v1 rheology tables."""
+import argparse
+from collections import defaultdict
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+sys.path.insert(0, str(HERE.parents[1] / 'analysis'))
+from analyze_p42_rheology_pilot import read_stress_correlator, require_matching_lags
+
+STEPS, DT, TEMPERATURE = 100_000_000, 0.01, 1.0
+REPLICAS = ('r001', 'r002', 'r003')
+T95 = math.sqrt(2 * .95**2 / (1 - .95**2))  # Exact two-sided critical value for df=2.
+LATE = 100.0
+PERIOD = 10_000.0
+ANCHORS = (10.24, 102.4, 983.04, 10485.76)
+DATA = REPO / 'data'
+ROOT = DATA / 'analysis/rheology'
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def pin(path, expected):
+    content = path.read_bytes()
+    require(sha(content) == expected, f'SHA256 mismatch: {path}')
+    return content
+
+
+def read_csv(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def write_csv(path, rows):
+    with path.open('x', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def grid(samples=STEPS):
+    result = [(i * DT, samples - i) for i in range(min(samples, 16))]
+    for level in range(1, 40):
+        count = samples // 2**level
+        result.extend(((i * 2**level) * DT, count - i)
+                      for i in range(8, min(count, 16)))
+    return result
+
+
+def check_grid(rows):
+    expected = grid()
+    require(len(rows) == len(expected) == 195, 'expected 195 lag bins')
+    for row, (time, count) in zip(rows, expected):
+        require(math.isclose(row['time'], time, rel_tol=2e-15, abs_tol=1e-15)
+                and row['n_pairs'] == count, f'lag/count mismatch at {time}')
+
+
+def read_history(row, system, data):
+    sid, replica = row['system_id'], row['replica']
+    require(replica in REPLICAS and row['canonical_directory'] ==
+            f"{system['canonical_system_directory']}/{replica}" and
+            row['category'] == system['category'] and
+            row['e1_family'] == f"{system['geometry']}/{replica}" and
+            row['production_steps'] == row['stress_samples'] == str(STEPS) and
+            row['lag_bins'] == '195' and row['timestep'] == system['timestep'] == str(DT) and
+            row['completion'] == 'uninterrupted_complete' and row['numerical_validation'] == 'valid',
+            f'manifest mapping differs: {sid}/{replica}')
+    directory = data / row['canonical_directory']
+    require(directory.resolve(strict=True) == Path(row['original_directory']),
+            f'canonical target differs: {directory}')
+    receipt_path = directory / 'validated.json'
+    require(receipt_path.resolve(strict=True) == Path(row['receipt']), f'receipt path: {directory}')
+    receipt = json.loads(pin(receipt_path, row['receipt_sha256']))
+    binding = json.loads((directory / 'validated_binding.json').read_bytes())
+    require(binding == dict(receipt='validated.json', sha256=row['receipt_sha256']),
+            f'validation binding differs: {directory}')
+    identity = receipt['identity']
+    expected_identity = dict(system=sid, replica=int(replica[1:]), history_sha256=row['history_sha256'],
+                             start_step=int(row['start_step']), end_step=int(row['end_step']),
+                             steps=STEPS, command=json.loads(row['command']))
+    require(all(identity[k] == v for k, v in expected_identity.items())
+            and receipt['status'] == 'independently_validated', f'receipt identity: {directory}')
+    numerical = receipt['numerical']
+    require(numerical['stress_samples'] == STEPS and numerical['lag_bins'] == 195
+            and numerical['six_channel_normalization'] == 'existing_P4_reader_pass'
+            and numerical['endpoint']['status'] == 'valid', f'receipt numerical scope: {directory}')
+    digests = json.loads(row['output_sha256'])
+    snapshot = {}
+    for name in ('run.stress_correlator', 'run.thermo.tsv', 'run.complete.json'):
+        path = directory / name
+        require(receipt['output_sha256'][str(path.resolve(strict=True))] == digests[name],
+                f'receipt digest differs: {path}')
+        snapshot[name] = pin(path, digests[name])
+    completion = json.loads(snapshot['run.complete.json'])
+    require(completion['status'] == 'complete' and completion['production_steps'] == STEPS and
+            completion['initial_absolute_step'] == identity['start_step'] and
+            completion['final_absolute_step'] == identity['end_step'] and
+            identity['end_step'] - identity['start_step'] == STEPS, f'completion differs: {directory}')
+    path = directory / 'run.stress_correlator'
+    require(not (directory / 'run.state').exists(), f'unexpected temperature companion: {directory}')
+    meta, rows = read_stress_correlator(str(path))
+    require(path.read_bytes() == snapshot[path.name] and
+            (directory / 'run.thermo.tsv').read_bytes() == snapshot['run.thermo.tsv'],
+            f'stress or thermo changed while reading: {directory}')
+    require(meta['temperature'] == float(system['temperature']) == TEMPERATURE and
+            meta['dt'] == DT and meta['stress_samples'] == STEPS and
+            meta['support_mode'] == 'exact_n_pairs', f'stress convention differs: {directory}')
+    check_grid(rows)
+    return dict(path=str(path), metadata=meta, rows=rows)
+
+
+def point(values):
+    require(len(values) == 3 and all(math.isfinite(v) for v in values),
+            'statistics require three finite replica values')
+    mean = statistics.mean(values)
+    sd = statistics.stdev(values)
+    se = sd / math.sqrt(3)
+    return dict(zip(REPLICAS, values), mean=mean, sd=sd, se=se, ci_low=mean-T95*se,
+                ci_high=mean+T95*se, signed_signal_to_se=mean/se if se else '',
+                max_leave_one_out_shift=max(abs((sum(values)-v)/2-mean) for v in values))
+
+
+def combine(histories, control=None):
+    ordered = [histories[r] for r in REPLICAS]
+    require_matching_lags(ordered)
+    if control:
+        require_matching_lags(ordered + [control[r] for r in REPLICAS])
+    rows = []
+    for index, source in enumerate(ordered[0]['rows']):
+        values = [history['rows'][index]['G'] for history in ordered]
+        if control:
+            values = [g - control[r]['rows'][index]['G'] for r, g in zip(REPLICAS, values)]
+        rows.append(dict(time=source['time'], **point(values), n_pairs=source['n_pairs']))
+    return rows
+
+
+def match_families(associated, control):
+    for replica in REPLICAS:
+        a, b = associated[replica], control[replica]
+        for field in ('e1_family', 'e1_parent', 'e1_sha256'):
+            require(a[field] == b[field], f"matched family {field} differs: {a['system_id']}/{replica}")
+
+
+def summarize(sid, rows):
+    late = [r for r in rows if r['time'] >= LATE]
+    supported = [r for r in late if r['time'] <= PERIOD]
+    signs = [math.copysign(1, r['mean']) for r in late if r['mean'] != 0]
+    summary = dict(system_id=sid, bins=len(rows), late_start=late[0]['time'],
+                   max_lag=rows[-1]['time'], final_n_pairs=rows[-1]['n_pairs'],
+                   nonpositive_mean_bins=sum(r['mean'] <= 0 for r in rows),
+                   late_nonpositive_mean_bins=sum(r['mean'] <= 0 for r in late),
+                   late_sign_changes=sum(a != b for a, b in zip(signs, signs[1:])),
+                   late_mixed_replica_sign_bins=sum(min(r[k] for k in REPLICAS) < 0 <
+                                                     max(r[k] for k in REPLICAS) for r in late),
+                   late_zero_compatible_bins=sum(r['ci_low'] <= 0 <= r['ci_high'] for r in late),
+                   last_positive_ci_lag=max((r['time'] for r in late if r['ci_low'] > 0), default=''),
+                   descriptive_window_positive_ci_bins=sum(r['ci_low'] > 0 for r in supported),
+                   descriptive_window_bins=len(supported),
+                   max_late_leave_one_out_shift=max(r['max_leave_one_out_shift'] for r in late))
+    for anchor in (0, *ANCHORS):
+        row = next(r for r in rows if math.isclose(anchor, r['time'], rel_tol=1e-12))
+        for key in ('mean', 'ci_low', 'ci_high', 'n_pairs', 'signed_signal_to_se', 'max_leave_one_out_shift'):
+            summary[f'{key}_t{anchor:.12g}'] = row[key]
+    return summary
+
+
+def analyze(data, output):
+    output = output.absolute()
+    require(not output.exists() and not output.is_symlink(), f'analysis path already exists: {output}')
+    require(output.parent == ROOT and ROOT.resolve(strict=True) == ROOT
+            and re.fullmatch(r'exploratory_v[1-9][0-9]*', output.name),
+            'use a new exploratory_vN folder in the canonical rheology directory')
+    seal_path = HERE.parent / 'scientific_dataset/MANIFESTS.sha256'
+    manifest_hashes = {}
+    for line in seal_path.read_text().splitlines():
+        digest, name = line.split('  ')
+        if name in ('manifests/systems.csv', 'manifests/trajectories.csv'):
+            pin(data / name, digest)
+            manifest_hashes[Path(name).name] = digest
+    require(len(manifest_hashes) == 2, 'missing closure seal for analysis inputs')
+    system_rows = read_csv(data / 'manifests/systems.csv')
+    systems = {s['system_id']: s for s in system_rows}
+    trajectories = read_csv(data / 'manifests/trajectories.csv')
+    keys = {(r['system_id'], r['replica']) for r in trajectories}
+    require(len(trajectories) == len(keys) == 69 and len(systems) == len(system_rows) == 23 and
+            keys == {(sid, r) for sid in systems for r in REPLICAS} and
+            sum(s['category'] == 'associating' for s in systems.values()) == 15 and
+            len({r['history_sha256'] for r in trajectories}) == 69 and
+            len({r['original_directory'] for r in trajectories}) == 69, 'dataset inventory differs')
+    histories = defaultdict(dict)
+    ancestry = defaultdict(dict)
+    for row in trajectories:
+        sid, replica = row['system_id'], row['replica']
+        histories[sid][replica] = read_history(row, systems[sid], data)
+        ancestry[sid][replica] = row
+    curves = {sid: combine(histories[sid]) for sid in sorted(systems)}
+    differences = {}
+    pair_rows = []
+    for sid, system in systems.items():
+        if system['category'] != 'associating':
+            continue
+        control = system['geometry'] + '_NONASSOC'
+        match_families(ancestry[sid], ancestry[control])
+        differences[sid] = combine(histories[sid], histories[control])
+        for replica in REPLICAS:
+            a, b = ancestry[sid][replica], ancestry[control][replica]
+            pair_rows.append(dict(associating=sid, control=control, replica=replica,
+                                  e1_family=a['e1_family'], e1_sha256=a['e1_sha256'],
+                                  associating_history=a['history_sha256'],
+                                  control_history=b['history_sha256']))
+    summary = [dict(systems[sid], **summarize(sid, rows)) for sid, rows in curves.items()]
+    output.mkdir(exist_ok=False)
+    (output / 'curves').mkdir()
+    (output / 'matched').mkdir()
+    for sid, rows in curves.items():
+        write_csv(output / 'curves' / f'{sid}.csv', rows)
+    for sid, rows in differences.items():
+        write_csv(output / 'matched' / f'{sid}.csv', rows)
+    write_csv(output / 'matched' / 'families.csv', pair_rows)
+    write_csv(output / 'input_manifest.csv', trajectories)
+    write_csv(output / 'summary.csv', summary)
+    provenance = dict(version=output.name, git_sha=subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
+        source_sha256={p.name: sha(p.read_bytes()) for p in sorted(HERE.glob('*.txt'))},
+        parser_sha256=sha(Path(sys.modules['analyze_p42_rheology_pilot'].__file__).read_bytes()),
+        dataset_manifests=manifest_hashes, python=sys.version.split()[0],
+        replicas=3, degrees_of_freedom=2, student_t_95=T95, steps=STEPS, dt=DT,
+        temperature=TEMPERATURE, lag_bins=195, descriptive_late_start=LATE,
+        descriptive_window_end=PERIOD, anchor_lags=ANCHORS, length_units='sigma',
+        time_units='tau', modulus_units='epsilon/sigma^3')
+    (output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    print('PASS 69 authenticated stress inputs, 23 system curves, 15 matched contrasts')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=ROOT / 'exploratory_v1')
+    analyze(DATA, parser.parse_args().output)

@@ -1,0 +1,255 @@
+"""Read authenticated production records, reduce CPU scans, and compare history means."""
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+DATA = REPO/'data'
+DYNAMICS = DATA/'analysis/dynamics/bond_kinetics_v1'
+TOPOLOGY = DATA/'analysis/topology/association_network_v1'
+RHEOLOGY = DATA/'analysis/rheology'
+sys.path.insert(0, str(HERE.parents[1]/'analysis'))
+from analyze_p45_topology import read_system
+from analyze_p46_bond_dynamics import read_restart
+from analyze_p42_rheology_pilot import student_t_critical_95
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def table(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def save(path, rows):
+    with path.open('x', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(4*1024**2), b''):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def signature(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def pin(path, expected, pinned):
+    before = signature(path)
+    need(digest(path) == expected and signature(path) == before, f'input digest differs: {path}')
+    pinned[path] = before
+
+
+def survival(histogram, horizon=250000):
+    """Product-limit lifetime and restricted mean for observed formations."""
+    risk = sum(b+d for _, b, d in histogram)
+    s, area, previous = 1., 0., 0
+    rows = [(0, s, risk, 0, 0)]
+    median = characteristic = ''
+    for time, failures, censor in histogram:
+        if time <= horizon:
+            area += (time-previous)*s
+            previous = time
+        if failures:
+            s *= 1-failures/risk
+        rows.append((time, s, risk, failures, censor))
+        if median == '' and s <= .5:
+            median = time
+        if characteristic == '' and s <= 1/math.e:
+            characteristic = time
+        risk -= failures+censor
+    need(risk == 0, 'lifetime risk accounting')
+    if histogram[-1][0] < horizon and s > 0:
+        area = ''
+    elif previous < horizon:
+        earlier = next((r[1] for r in reversed(rows) if r[0] <= horizon), 1.)
+        area += (horizon-previous)*earlier
+    return rows, median, characteristic, area
+
+
+FRAME = ('step','bonds','intra','inter','parallel_excess','cycle_rank','components','largest','isolated')
+
+
+def mean_measurements(rows, keys):
+    return {key: statistics.mean(r[key] for r in rows) for key in keys}
+
+
+def reduce_history(task):
+    row, system, scanner, scratch = task
+    sid, replica = row['system_id'], row['replica']
+    source = DATA/row['canonical_directory']
+    pinned = {}
+    need(source.resolve() == Path(row['original_directory']), 'canonical target differs')
+    receipt_path = source/'validated.json'
+    pin(receipt_path, row['receipt_sha256'], pinned)
+    receipt = json.loads(receipt_path.read_bytes())
+    need(receipt['identity']['history_sha256'] == row['history_sha256'], 'history digest differs')
+    outputs = ('run.events','run.topology','run.final_associations')
+    for name in outputs:
+        expected = json.loads(row['output_sha256'])[name]
+        need(expected == receipt['output_sha256'][str(source.resolve()/name)], 'output manifest differs')
+        pin(source/name, expected, pinned)
+    prefix = Path(row['e2_parent_prefix'])
+    if not row['e2_parent_prefix']:
+        for name, expected_line_count in zip(outputs, (0,10000,0)):
+            with (source/name).open() as stream:
+                entries = [line.split() for line in stream if line.strip() and not line.startswith('#')]
+            need(len(entries) == expected_line_count and all(
+                line[0] == 'FRAME' and line[-1] == '0' for line in entries), 'control contains association')
+        need(all(signature(path)==sig for path,sig in pinned.items()), 'control changed during scan')
+        return None
+    state, restart = Path(row['production_initialization']), Path(str(prefix)+'.assoc_restart')
+    pin(state, row['initialization_sha256'], pinned)
+    pin(restart, row['e2_associations_sha256'], pinned)
+    geometry = read_system(state, 2)
+    stars = len(geometry['stars'])
+    stickers = len(geometry['stickers'])
+    need(stickers == stars*int(system['functionality']), 'sticker functionality differs')
+    with (source/'run.events').open() as stream:
+        headers = [next(stream) for _ in range(3)]
+    native = dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+    native['start_step'], native['dt'] = int(native['start_step']), float(native['dt'])
+    native['initial_state_seed'] = int(native['initial_state_seed'])
+    need(native['start_step'] == int(row['start_step']) and native['Nevery'] == '100'
+         and native['dt'] == .01 and float(native['T']) == 1 and float(native['nu0']) == 20
+         and float(native['Ea']) == float(system['Ea']) and float(native['Ee']) == float(system['Ee']),
+         'event physics differs')
+    initial = read_restart(restart, geometry, native)
+    mapping = {star:i+1 for i,star in enumerate(geometry['stars'])}
+    mapping_path = scratch/f'{sid}_{replica}.map'
+    with mapping_path.open('w') as stream:
+        stream.write(f"{row['start_step']} {row['end_step']} {max(geometry['stickers'])} "
+                     f"{stars} {stickers} {len(initial)}\n")
+        for atom in sorted(geometry['stickers']):
+            mol = geometry['atom_to_star'][atom]
+            need(mapping[mol] == mol, 'scanner expects contiguous star IDs from 1')
+            stream.write(f'{atom} {mol}\n')
+        for a,b in sorted(initial):
+            stream.write(f'{a} {b}\n')
+    raw = subprocess.check_output([str(scanner), str(mapping_path), *(str(source/n) for n in outputs)], text=True)
+    need(all(signature(path)==sig for path,sig in pinned.items()), 'association input changed during scan')
+    parsed = defaultdict(list)
+    for line in raw.splitlines():
+        key,*values = line.split(',')
+        parsed[key].append(tuple(map(int,values)))
+    first, makes, breaks, left_breaks, left_end, exposure_steps, final, frames, n = parsed['S'][0]
+    expected = json.loads(row['chemistry'])
+    need(makes == expected['creations'] and breaks == expected['breaks'] and n == stickers
+         and frames == 10000 and first == len(initial), 'reported journal counts disagree')
+    km, median, characteristic, rmst = survival(parsed['L'])
+    known_breaks = sum(r[1] for r in parsed['L'])
+    right = sum(r[2] for r in parsed['L'])
+    need(known_breaks + right == makes and right + left_end == final, 'lifetime censoring accounting')
+    exposure = exposure_steps*.01
+    run_time = 1000000.
+    key = dict(system_id=sid, replica=replica)
+    kinetics = dict(**key, creations=makes, breaks=breaks, breaks_per_time=breaks/run_time,
+                    exposure=exposure, mean_active=exposure/run_time,
+                    occupied_fraction=2*exposure/(run_time*stickers),
+                    break_hazard=breaks/exposure, turnover_lifetime=exposure/breaks,
+                    incident_breaks=known_breaks, right_censored=right, initial_bonds=first,
+                    initial_breaks=left_breaks, initial_still_active=left_end,
+                    lifetime_median=median, lifetime_1e=characteristic, rmst_250000=rmst)
+    for gap, eligible, returned in parsed['R']:
+        kinetics[f'return_{gap}_eligible'] = eligible
+        kinetics[f'return_{gap}_events'] = returned
+        kinetics[f'return_{gap}_fraction'] = returned/eligible
+    rows = [dict(zip(FRAME,r)) for r in parsed['F']]
+    for r in rows:
+        r['largest_fraction'] = r['largest']/stars
+        r['isolated_fraction'] = r['isolated']/stars
+        r['intra_fraction'] = r['intra']/r['bonds'] if r['bonds'] else 0.
+        r['occupied_fraction'] = 2*r['bonds']/stickers
+    metrics = [k for k in rows[0] if k != 'step']
+    topology = dict(**key, **mean_measurements(rows,metrics),
+                    **{f'{name}_{field}':value for name,half in
+                       [('early',rows[:5000]),('late',rows[5000:])]
+                       for field,value in mean_measurements(half,metrics).items()})
+    components = [dict(**key, size=size, component_count=count, frame_count=frames,
+                       pooled_star_fraction=size*count/(frames*stars))
+                  for size,count in parsed['H']]
+    need(sum(c['size']*c['component_count'] for c in components) == frames*stars, 'component conservation')
+    survival_rows = [dict(**key, life=t, survival=s, at_risk=r, breaks=b, censored=c)
+                     for t,s,r,b,c in km]
+    return kinetics, topology, components, survival_rows
+
+
+def summarize(rows):
+    by_system = defaultdict(list)
+    for r in rows:
+        by_system[r['system_id']].append(r)
+    result = []
+    for sid, group in sorted(by_system.items()):
+        need(len(group)==3,'expected three histories')
+        fields = {'system_id':sid}
+        for key in group[0]:
+            if key in ('system_id','replica'):
+                continue
+            values = [r[key] for r in group]
+            if '' in values:
+                fields.update({key:'',key+'_lo':'',key+'_hi':''})
+                continue
+            mean = statistics.mean(values)
+            margin = student_t_critical_95(2)*statistics.stdev(values)/math.sqrt(3)
+            fields.update({key:mean,key+'_lo':mean-margin,key+'_hi':mean+margin})
+        result.append(fields)
+    return result
+
+
+def main(workers):
+    for out in (DYNAMICS,TOPOLOGY):
+        need(out.parent.resolve()==out.parent and not out.exists() and not out.is_symlink(),
+             f'use a fresh canonical directory: {out}')
+    systems = {r['system_id']:r for r in table(DATA/'manifests/systems.csv')}
+    manifest = table(DATA/'manifests/trajectories.csv')
+    need(len(manifest)==69 and len({(r['system_id'],r['replica']) for r in manifest})==69 and
+         manifest == table(RHEOLOGY/'green_kubo_v1/input_manifest.csv'), 'inventory differs from R2')
+    with TemporaryDirectory(prefix='kg-r3-') as temp, ThreadPoolExecutor(max_workers=workers) as pool:
+        scratch = Path(temp)
+        binary = scratch/'scan'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        str(HERE/'SCAN.txt'),'-o',str(binary)],check=True)
+        tasks = [(row,systems[row['system_id']],binary,scratch) for row in manifest]
+        values = []
+        for task, value in zip(tasks,pool.map(reduce_history,tasks)):
+            print(task[0]['system_id'], task[0]['replica'], 'PASS', flush=True)
+            if value:
+                values.append(value)
+    need(len(values)==45,'associating history count differs')
+    kinetics, topology, components, km = zip(*values)
+    for out in (DYNAMICS,TOPOLOGY):
+        out.mkdir()
+    save(DYNAMICS/'history.csv',kinetics)
+    save(DYNAMICS/'systems.csv',summarize(kinetics))
+    save(DYNAMICS/'survival.csv',[r for group in km for r in group])
+    save(DYNAMICS/'input_manifest.csv',manifest)
+    save(TOPOLOGY/'history.csv',topology)
+    save(TOPOLOGY/'systems.csv',summarize(topology))
+    save(TOPOLOGY/'components.csv',[r for group in components for r in group])
+    print('PASS 45 event reconstructions and 450000 matching topology frames, 24 controls empty')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--workers', type=int, default=4, choices=range(1,9))
+    main(parser.parse_args().workers)

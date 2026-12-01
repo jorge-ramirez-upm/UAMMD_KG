@@ -1,0 +1,114 @@
+"""Focused CPU tests of reciprocal phases, episode boundaries, and figures."""
+import math
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+HERE=Path(__file__).resolve().parent
+S=runpy.run_path(str(HERE/'SCATTER.txt'))
+E=runpy.run_path(str(HERE/'EXCHANGE.txt'))
+
+
+class Tests(unittest.TestCase):
+    def test_scattering_all_origins_and_periodic_phases(self):
+        rng=np.random.default_rng(42)
+        positions=rng.normal(size=(57,4,3)).cumsum(axis=0)
+        positions[:,0,0]+=np.arange(57)*12
+        q=S['shell']([10.,10.,10.],2)
+        self.assertAlmostEqual(q,4*math.pi/10)
+        lags=[0,1,7,30,56]
+        brute=[1.]+[np.cos(q*(positions[k:]-positions[:-k])).mean() for k in lags[1:]]
+        np.testing.assert_allclose(S['fs'](positions,q,lags),brute,atol=7e-7)
+        shifted=positions+10*rng.integers(-4,5,size=positions.shape)
+        np.testing.assert_allclose(S['fs'](shifted,q,lags),brute,atol=7e-7)
+        with self.assertRaises(ValueError):
+            S['shell']([10.,10.,12.],2)
+
+    def test_collective_subtraction_and_crossing(self):
+        start=np.arange(12.).reshape(1,4,3)
+        translated=start+np.arange(12)[:,None,None]*np.array([.7,1.,1.4])
+        lags=[1,4,9]
+        self.assertTrue((S['fs'](translated,.8,lags)<.98).all())
+        np.testing.assert_allclose(S['fs'](translated,.8,lags,relative=True),1.,atol=1e-6)
+        self.assertEqual(S['crossing']([1,.5],[100,200]),'')
+        self.assertAlmostEqual(S['crossing']([.6,.2],[100,200]),100+250*(.6-1/math.e))
+
+    def test_exchange_rebinding_and_same_sweep_replacement(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            scanner=root/'scan'
+            subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-x','c++',
+                            '-I',str(HERE.parent/'bond_network_rheology'),
+                            str(HERE/'EXCHANGE_SCAN.txt'),'-o',str(scanner)],check=True)
+            mapping,events,final=(root/n for n in ('map','events','final'))
+            mapping.write_text('0 1000 6 6 1\n1 1\n2 2\n3 3\n4 3\n5 4\n6 5\n1 2\n')
+            events.write_text('100 1 B 1 2 1 2\n100 1 C 1 3 1 3\n200 2 B 1 3 1 3\n'
+                              '300 3 C 1 3 1 3\n400 4 B 1 3 1 3\n400 4 C 1 4 1 3\n'
+                              '500 5 C 2 5 2 4\n600 6 B 2 5 2 4\n')
+            final.write_text('1 4 1 3\n')
+            args=[str(scanner),str(mapping),str(events),str(final)]
+            rows=subprocess.check_output(args,text=True).splitlines()
+            self.assertEqual(rows,['L,3,1,0','L,5,0,2','L,6,0,2','L,9,0,1',
+                                  'S,4,4,1,5,3,2,0,1,1,2,1,0,0,1'])
+            final.write_text('')
+            self.assertNotEqual(subprocess.run(args,capture_output=True).returncode,0)
+
+    def test_initial_unknown_age_never_becomes_incident_on_return(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            scanner=root/'scan'
+            subprocess.run(['g++','-std=c++17','-O2','-x','c++',
+                            '-I',str(HERE.parent/'bond_network_rheology'),
+                            str(HERE/'EXCHANGE_SCAN.txt'),'-o',str(scanner)],check=True)
+            mapping,events,final=(root/n for n in ('map','events','final'))
+            mapping.write_text('0 1000 2 2 1\n1 1\n2 2\n1 2\n')
+            events.write_text('100 1 B 1 2 1 2\n200 2 C 1 2 1 2\n300 3 B 1 2 1 2\n')
+            final.write_text('')
+            self.assertEqual(subprocess.check_output([str(scanner),str(mapping),str(events),str(final)],
+                                                    text=True).strip(),'S,1,2,0,0,0,0,2,0,0,2,0,0,0,0')
+
+    def test_cpu_figure_regeneration(self):
+        for source,count in ((S['OUT'],4),(E['OUT'],3)):
+            original=source/'figures'
+            scripts={p.stem for p in original.glob('*.py')}-{'plot_r5'}
+            self.assertEqual(len(scripts),count)
+            with tempfile.TemporaryDirectory() as name:
+                root=Path(name)
+                for csv in ('central_curves.csv','relaxation.csv','central_survival.csv','comparison.csv'):
+                    if (source/csv).exists():
+                        shutil.copyfile(source/csv,root/csv)
+                shutil.copytree(original,root/'figures',
+                                ignore=shutil.ignore_patterns('*.pdf','*.png','__pycache__'))
+                for ext in ('pdf','png'):
+                    self.assertEqual(scripts,{p.stem for p in original.glob('*.'+ext)})
+                for script in sorted(scripts):
+                    subprocess.run([sys.executable,script+'.py'],cwd=root/'figures',check=True)
+                    for ext in ('pdf','png'):
+                        name=f'{script}.{ext}'
+                        self.assertEqual((root/'figures'/name).read_bytes(),(original/name).read_bytes())
+
+    def test_real_input_scope_and_previous_checks(self):
+        data=S['DATA']/'analysis'
+        self.assertEqual(len(S['table'](E['OUT']/'history.csv')),45)
+        for out,file,n in ((S['OUT'],'relaxation.csv',78),(E['OUT'],'comparison.csv',23)):
+            self.assertEqual(len(S['table'](out/file)),n)
+        for local,published in (
+            ('dynamics/com_transport_v1/inputs.csv','molecular_transport/inputs.csv'),
+            ('dynamics/com_transport_v1/system_metrics.csv','molecular_transport/transport_systems.csv'),
+            ('dynamics/bond_kinetics_v1/history.csv','bond_network_rheology/kinetics_histories.csv'),
+            ('dynamics/bond_kinetics_v1/systems.csv','bond_network_rheology/kinetics_systems.csv'),
+            ('topology/association_network_v1/history.csv','bond_network_rheology/topology_histories.csv'),
+            ('rheology/green_kubo_v1/viscosity.csv','rheology_green_kubo/viscosity.csv'),
+            ('rheology/exploratory_v1/summary.csv','rheology_exploratory/summary.csv'),
+        ):
+            self.assertEqual((data/local).read_bytes(),(HERE.parent/published).read_bytes())
+
+
+if __name__=='__main__':
+    unittest.main(verbosity=2)

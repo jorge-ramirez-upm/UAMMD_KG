@@ -1,0 +1,76 @@
+// CPU text reader for the authenticated version-2 COM stream.
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+void require(bool ok, const char* message) {
+  if (!ok) {
+    throw std::runtime_error(message);
+  }
+}
+
+template<class T> T field(const char*& p) {
+  while (*p == ' ' || *p == '\t') {
+    ++p;
+  }
+  const char* end = p;
+  while (*end && *end != ' ' && *end != '\t' && *end != '\n') {
+    ++end;
+  }
+  T value{};
+  auto result = std::from_chars(p, end, value);
+  require(result.ec == std::errc{} && result.ptr == end, "invalid COM number");
+  p = end;
+  return value;
+}
+
+int main(int argc, char** argv) try {
+  require(argc == 7, "usage: reader input output molecule_ids start cadence frames");
+  std::ifstream molecules(argv[3]);
+  std::vector<int> ids;
+  int molecule;
+  while (molecules >> molecule) {
+    ids.push_back(molecule);
+  }
+  require(!ids.empty(), "empty molecule list");
+  const int initial = std::stoi(argv[4]);
+  const int cadence = std::stoi(argv[5]);
+  const int frames = std::stoi(argv[6]);
+  std::ifstream input(argv[1]);
+  std::ofstream output(argv[2], std::ios::binary);
+  require(input.good() && output.good(), "could not open COM streams");
+  std::string line;
+  while (std::getline(input, line) && line != "# END_KG_COM_TRANSPORT") {
+  }
+  require(line == "# END_KG_COM_TRANSPORT", "missing end of COM header");
+  std::vector<double> coordinates(3 * ids.size());
+  for (int frame = 1; frame <= frames; ++frame) {
+    int step = initial + frame * cadence;
+    for (std::size_t m = 0; m < ids.size(); ++m) {
+      require(bool(std::getline(input, line)), "truncated COM series");
+      const char* p = line.c_str();
+      require(field<int>(p) == step, "COM step differs");
+      require(std::abs(field<double>(p) - step * .01) < 1e-8, "COM time differs");
+      require(field<int>(p) == ids[m], "COM molecule order differs");
+      for (int axis = 0; axis < 3; ++axis) {
+        double value = field<double>(p);
+        require(std::isfinite(value), "nonfinite COM");
+        coordinates[3*m + axis] = value;
+      }
+      require(*p == '\0', "extra COM columns");
+    }
+    output.write(reinterpret_cast<const char*>(coordinates.data()), coordinates.size()*sizeof(double));
+  }
+  require(!std::getline(input, line) && input.eof(), "extra COM samples");
+  output.flush();
+  require(output.good(), "COM scratch output failed");
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

@@ -44,6 +44,9 @@ def accept(root, output, attempt, reviewer, evidence, identifiers, qualification
         plan = e2.verify(root, e2.inside(root, attempt))
         require(not plan['smoke'] and campaign.e2_bank_id(plan['system']) == bank,
                 'smokes or wrong banks cannot be accepted')
+        if plan.get('lineage_mode'):
+            require(not plan['reference_control'] and qualification.strip(),
+                    'derived controls cannot be accepted; derived targets require qualification')
         source = attempt / 'plan.json'
         for entry in plan['histories']:
             prefix = entry['output_prefix']
@@ -51,6 +54,8 @@ def accept(root, output, attempt, reviewer, evidence, identifiers, qualification
                                 chemistry_seed=entry['chemistry_seed'], physics=entry['physics'],
                                 sha256=e2.hash_files([Path(prefix + suffix) for suffix in e2.validation.OUTPUTS] +
                                                     [Path(prefix).parent / 'complete.json', source])))
+            if entry.get('lineage'):
+                entries[-1]['lineage'] = entry['lineage']
     record = dict(schema_version=1, stage='E2_acceptance', bank_id=bank,
                   provenance_kind='corrected_C1_8M' if c1 else 'E2_G1_segment',
                   status='accepted_with_qualification' if qualification else 'accepted',
@@ -88,6 +93,35 @@ def exclusive_validate(record, systems):
             require(source.get('stage') == 'E2-G1' and source.get('smoke') is False,
                     'accepted source is not an ordinary E2 segment')
             history = source['histories'][entry['replica'] - 1]
+            if source.get('lineage_mode'):
+                import kg_assoc_e2_transfer as transfer
+                require(not source['reference_control'] and
+                        record['permitted_systems'] == [source['system']['system_id']] and
+                        record['status'] == 'accepted_with_qualification' and
+                        entry.get('lineage') == history['lineage'], 'derived acceptance lineage differs')
+                if source['lineage_mode'] == transfer.MODE:
+                    transfer.check_plan(Path(source['dataset_root']), Path(source['attempt']), source)
+                else:
+                    import kg_assoc_e2_next_extension as extension
+                    ea8 = (source['system']['system_id'] == 'F04_N010_RP080_EE08_EA08' and
+                           source['steps'] == 8000000 and
+                           all(h['start_step'] == 40000000 and h['end_step'] == 48000000
+                               for h in source['histories']))
+                    # The user accepts this exact triplet despite the unchanged scientific hold.
+                    ea10 = (source['system']['system_id'] == 'F04_N010_RP080_EE08_EA10' and
+                            record['source_plan_sha256'] ==
+                            '827db432d0abc3f660a16bd6746c9089c47b2daeaf39a73ec5a75906985fae06' and
+                            source['steps'] == 32000000 and
+                            all(h['start_step'] == 56000000 and h['end_step'] == 88000000
+                                for h in source['histories']) and
+                            'User-approved scientific exception: unresolved Ea10 r003 '
+                            'triangle/conformation regime.' in record['qualification'])
+                    require(source['lineage_mode'] == extension.MODE and (ea8 or ea10),
+                            'only the qualified Ea8 48M or explicitly excepted exact Ea10 88M '
+                            'reviewed extension may be accepted')
+                    extension.check_plan(Path(source['dataset_root']), Path(source['attempt']), source)
+            else:
+                require('lineage' not in entry, 'unexpected acceptance lineage')
             require(history['output_prefix'] == entry['prefix'] and
                     history['end_step'] == entry['end_step'] and
                     history['physics'] == entry['physics'] and

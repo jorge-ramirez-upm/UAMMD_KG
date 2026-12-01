@@ -1,0 +1,84 @@
+"""Combine scattering, partner persistence and earlier transport/rheology tables."""
+from collections import defaultdict
+import math
+from pathlib import Path
+import runpy
+
+HERE=Path(__file__).resolve().parent
+S=runpy.run_path(str(HERE/'SCATTER.txt'))
+E=runpy.run_path(str(HERE/'EXCHANGE.txt'))
+table,save,need=(S[k] for k in ('table','save','need'))
+SCAT,PART=S['OUT'],E['OUT']
+DATA=S['DATA']
+R1=runpy.run_path(str(HERE.parent/'rheology_exploratory/ANALYZE.txt'))
+DYN=DATA/'analysis/dynamics'
+CENTER='F04_N010_RP080'
+REPS=('r001','r002','r003')
+
+
+def fields(values):
+    if any(v=='' for v in values):
+        return dict(mean='',ci_low='',ci_high='',sd='',se='')
+    p=R1['point'](values)
+    return {k:p[k] for k in ('mean','ci_low','ci_high','sd','se')}
+
+
+def main():
+    grouped=defaultdict(lambda:defaultdict(list))
+    for row in table(SCAT/'history_curves.csv'):
+        grouped[row['system_id'],row['frame'],int(row['harmonic'])][row['replica']].append(row)
+    transport={r['system_id']:r for r in table(DYN/'com_transport_v1/system_metrics.csv')}
+    curves,crossings=[],[]
+    for (sid,frame,h),histories in sorted(grouped.items()):
+        r0=histories['r001']
+        q=float(r0[0]['q'])
+        time=[int(r['time']) for r in r0]
+        origins=[int(r['origins']) for r in r0]
+        for rows in histories.values():
+            need([(int(r['time']),int(r['origins']),float(r['q'])) for r in rows] ==
+                 list(zip(time,origins,[q]*len(time))),'replica scattering grids differ')
+        values=[[float(r['Fs']) for r in histories[rep]] for rep in REPS]
+        family=[]
+        identity=dict(system_id=sid,frame=frame,harmonic=h,q=q)
+        for t,n,series in zip(time,origins,zip(*values)):
+            stats=fields(series)
+            family.append(stats['mean'])
+            curves.append(dict(**identity,time=t,origins=n,**dict(zip(REPS,series)),**stats))
+        times=[S['crossing'](v,time) for v in values]
+        decay=S['crossing'](family,time)
+        d=transport[sid]
+        expectation=1/(float(d['D_mean'])*q*q) if d['D_mean'] and frame=='lab' else ''
+        crossings.append(dict(**identity,first_time=time[0],last_time=time[-1],
+                              first_Fs_mean=family[0],first_Fs_min=min(v[0] for v in values),
+                              first_lag_shallow=min(v[0] for v in values)>=.8,
+                              **dict(zip(REPS,times)),crossing_mean_curve=decay,
+                              histories_crossed=sum(v!='' for v in times),**fields(times),
+                              diffusion_prediction=expectation,
+                              crossing_over_prediction=decay/expectation if decay!='' and expectation!='' else ''))
+    need(len(grouped)==78 and len(crossings)==78,'scattering scope differs')
+    save(SCAT/'curves.csv',curves)
+    save(SCAT/'relaxation.csv',crossings)
+
+    old={r['system_id']:r for r in table(DYN/'bond_kinetics_v1/comparison.csv')}
+    partner={r['system_id']:r for r in table(PART/'systems.csv')}
+    settings={r['system_id']:r for r in table(DATA/'manifests/systems.csv')}
+    scatter={(r['system_id'],r['frame'],r['harmonic']):r for r in crossings}
+    rows=[]
+    for sid,sys in settings.items():
+        p=partner.get(sid,{})
+        r=old.get(sid,{})
+        d=transport[sid]
+        rows.append(dict(system_id=sid,Ee=sys['Ee'],Ea=sys['Ea'],geometry=sys['geometry'],
+                         continuous_1e=r.get('lifetime_1e',''),partner_1e=p.get('renormalized_1e',''),
+                         partner_over_continuous=p.get('lifetime_ratio',''),
+                         stress_time=r.get('stress_crossing_mean_curve',''),
+                         eta=r.get('eta',''),D=d['D_mean'],D_eff_400000=d['Deff_mean_400000'],
+                         **{f'Fs_lab_h{h}':scatter[sid,'lab',h]['crossing_mean_curve'] for h in (1,2,4)},
+                         **{f'Fs_relative_h{h}':scatter.get((sid,'relative',h),{}).get('crossing_mean_curve','')
+                            for h in (1,2,4)}))
+    save(PART/'comparison.csv',rows)
+    print('PASS 78 scattering curves/relaxation summaries and 23 joined systems')
+
+
+if __name__=='__main__':
+    main()

@@ -1,0 +1,21 @@
+{
+  "git_sha": "eae8071ddacf0db6518138c146722dba2f800c47",
+  "replica_n": 3,
+  "nominal_t_df": 2,
+  "RMST_horizon": 250000,
+  "stress_threshold": 0.01,
+  "stress_threshold_start": 102.4,
+  "time_per_sweep": 1,
+  "lammps_git_sha": "1c6faf70e94aef2389c208e8c80c60c084a96907",
+  "source_sha256": {
+    "ANALYZE.txt": "a9192a200b055592f7cc649870c34fa17c5411c3a55d28127074a42ed6c2ad2d",
+    "COMPARE.txt": "49bb248446d18b01e820603e635f9c9f5e4ceacf17bfd42863d636db415af271",
+    "FIGURES.txt": "266fcac63c4c6a7fe46843c5936c9d79c47162bcd7e51a89d65627eec3ff8439",
+    "PLOT.txt": "75f49cb87b648e24156b874dd95343cf8ffffb0e2d218d9a9cb41e1b4b6bea2c",
+    "SCAN.txt": "c13e53daf6aa8dff9bacc0f7968cd61bc33786db72f0c779bf5e5352add7c040",
+    "TEST.txt": "7b1d0fcf7d1956812f3418f3654a7b9a2a832980aeedf28a3009921ff3adbeff",
+    "VERIFY_R2.txt": "6662eb3901f5b9a95f524d2ca997072fb9f236e9c44457b4e0775b5ba779ad8f"
+  },
+  "R1_summary_sha256": "74e9bc9bd42f7d8072896c73c7e9a5e303e118d0fe9d307dd573e79062ebd05e",
+  "R2_viscosity_sha256": "64f3d71538b7288985f1bbdebf14fe947861b2d19d6f333ba1b869db37147c7f"
+}

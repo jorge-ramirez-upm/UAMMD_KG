@@ -1,0 +1,198 @@
+"""Integrate the authenticated signed stress grid and estimate Green–Kubo viscosities."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import runpy
+import statistics
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+R1 = runpy.run_path(str(HERE.parent / 'rheology_exploratory/ANALYZE.txt'))
+ROOT, DATA, REPLICAS = (R1[key] for key in ('ROOT', 'DATA', 'REPLICAS'))
+read_csv, write_csv, require, point = (R1[key] for key in ('read_csv', 'write_csv', 'require', 'point'))
+
+
+def integrate(times, stress):
+    require(len(times) == len(stress) and len(times) >= 2 and times[0] == 0
+            and all(map(math.isfinite, times + stress)), 'finite aligned series starting at lag zero required')
+    result = [0.]
+    for previous, current, first, second in zip(times, times[1:], stress, stress[1:]):
+        require(current > previous, 'nonascending lag grid')
+        result.append(result[-1] + .5 * (first + second) * (current - previous))
+    return result
+
+
+def lag_index(times, target):
+    require(target >= 0, 'negative lag')
+    matches = [i for i, time in enumerate(times) if math.isclose(time, target, abs_tol=1e-10)]
+    require(len(matches) == 1, f'lag {target} is absent or ambiguous')
+    return matches[0]
+
+
+def tail_integral(amplitude, tau, cutoff):
+    return amplitude * tau * math.exp(-cutoff / tau)
+
+
+def fit(times, stress, cumulative, start, end, cutoff):
+    i, j, k = [lag_index(times, t) for t in (start, end, cutoff)]
+    y = stress[i:j+1]
+    require(i <= k <= j and len(y) >= 3 and min(y) > 0, 'fit needs a positive observed interval')
+    slope, intercept = statistics.linear_regression(times[i:j+1], list(map(math.log, y)))
+    require(slope < 0, 'exponential fit has no terminal decay')
+    amplitude, tau = math.exp(intercept), -1/slope
+    tail = tail_integral(amplitude, tau, cutoff)
+    return dict(start=start, end=end, cutoff=cutoff, bins=len(y), amplitude=amplitude,
+                tau=tau, observed_G_at_cutoff=stress[k], fitted_G_at_cutoff=tail/tau,
+                numerical=cumulative[k], tail=tail, total=cumulative[k]+tail,
+                log_rmse=math.sqrt(statistics.mean(
+                    (math.log(g) - intercept - slope*t)**2 for t, g in zip(times[i:j+1], y))))
+
+
+def cutoff_range(times, means, lower, upper):
+    a, b = lag_index(times, lower), lag_index(times, upper)
+    require(a < b, 'invalid cutoff window')
+    return min(means[a:b+1]), max(means[a:b+1])
+
+
+def snapshot(path):
+    return {str(f.relative_to(path)): hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in sorted(path.rglob('*')) if f.is_file()}
+
+
+def analyze(output):
+    output = output.absolute()
+    require(output.parent == ROOT and ROOT.resolve(strict=True) == ROOT
+            and re.fullmatch(r'green_kubo_v[1-9][0-9]*', output.name)
+            and not output.exists() and not output.is_symlink(), f'use a fresh canonical R2 directory: {output}')
+    r1 = ROOT / 'exploratory_v1'
+    before = snapshot(r1)
+    systems = {s['system_id']: s for s in read_csv(DATA / 'manifests/systems.csv')}
+    choices = {c['system_id']: c for c in read_csv(HERE / 'choices.csv')}
+    require(len(systems) == 23 and set(systems) == set(choices), 'missing system or cutoff choice')
+    manifests = read_csv(DATA / 'manifests/trajectories.csv')
+    require(manifests == read_csv(r1 / 'input_manifest.csv') and len(manifests) == 69,
+            'R1 history manifest differs from the canonical manifest')
+    families = defaultdict(dict)
+    for row in manifests:
+        families[row['system_id']][row['replica']] = row
+    windows = defaultdict(list)
+    for row in read_csv(HERE / 'tail_windows.csv'):
+        windows[row['system_id']].append(row)
+
+    curves, measured, estimates, fit_rows, early = {}, {}, {}, [], []
+    for sid, system in systems.items():
+        original = read_csv(r1 / 'curves' / f'{sid}.csv')
+        authenticated = {}
+        for replica in REPLICAS:
+            h = R1['read_history'](families[sid][replica], system, DATA)
+            authenticated[replica] = h['rows']
+        reference = authenticated[REPLICAS[0]]
+        time = [r['time'] for r in reference]
+        counts = [r['n_pairs'] for r in reference]
+        require([(float(r['time']), int(r['n_pairs'])) for r in original] == list(zip(time, counts)),
+                f'R1 lag/count grid differs: {sid}')
+        stress = {}
+        cumulative = {}
+        for replica, rows in authenticated.items():
+            stress[replica] = [r['G'] for r in rows]
+            require([(r['time'], r['n_pairs']) for r in rows] == list(zip(time, counts))
+                    and stress[replica] == [float(r[replica]) for r in original],
+                    f'R1 signed stress differs: {sid}/{replica}')
+            cumulative[replica] = integrate(time, stress[replica])
+            k = lag_index(time, 1.28)
+            areas = [(.5*(a+b)*(t-s)) for a,b,s,t in
+                     zip(stress[replica][:k], stress[replica][1:k+1], time[:k], time[1:k+1])]
+            early.append(dict(system_id=sid, replica=replica, end=time[k], lag_zero_G=stress[replica][0],
+                              first_interval=areas[0], negative_intervals=sum(a < 0 for a in areas),
+                              negative_area=sum(a for a in areas if a < 0),
+                              positive_area=sum(a for a in areas if a > 0), signed_eta=cumulative[replica][k]))
+        curves[sid] = [dict(time=t, **point([cumulative[r][i] for r in REPLICAS]), n_pairs=counts[i])
+                       for i,t in enumerate(time)]
+        stress['mean'] = [statistics.mean(stress[r][i] for r in REPLICAS) for i in range(len(time))]
+        require(stress['mean'] == [float(r['mean']) for r in original], f'R1 mean differs: {sid}')
+        cumulative['mean'] = [r['mean'] for r in curves[sid]]
+
+        c = choices[sid]
+        cutoff = float(c['cutoff'])
+        k = lag_index(time, cutoff)
+        if sid in windows:
+            cases = {}
+            for w in windows[sid]:
+                for replica in ('mean', *REPLICAS):
+                    result = fit(time, stress[replica], cumulative[replica],
+                                 *(float(w[key]) for key in ('start', 'end', 'cutoff')))
+                    fit_rows.append(dict(system_id=sid, variant=w['variant'], history=replica, **result))
+                    cases[w['variant'], replica] = result
+            primary = cases['primary', 'mean']
+            require(primary['cutoff'] == cutoff, f'primary matching mismatch: {sid}')
+            values = [cases['primary', r]['total'] for r in REPLICAS]
+            alternatives = [fit['total'] for (variant, replica), fit in cases.items() if replica == 'mean']
+            numerical, tail = primary['numerical'], primary['tail']
+            best = primary['total']
+            low, high = min(alternatives), max(alternatives)
+            fit_fields = {name: primary[name] for name in ('start', 'end', 'tau', 'amplitude')}
+            measured[sid] = [dict(time=t, mean=stress['mean'][i], r001=stress['r001'][i],
+                                  r002=stress['r002'][i], r003=stress['r003'][i])
+                             for i,t in enumerate(time)]
+        else:
+            values = [cumulative[r][k] for r in REPLICAS]
+            numerical, tail = cumulative['mean'][k], 0.
+            best = numerical
+            low, high = cutoff_range(time, cumulative['mean'], float(c['lower']), float(c['upper']))
+            fit_fields = dict(start='', end='', tau='', amplitude='')
+        stats = point(values)
+        estimates[sid] = dict(**system, eta=best, method='exponential' if sid in windows else 'direct',
+                              cutoff=cutoff, n_pairs_at_cutoff=counts[k], numerical=numerical,
+                              tail=tail, tail_fraction=tail/best, lower_cutoff=c['lower'], upper_cutoff=c['upper'],
+                              sensitivity_low=low, sensitivity_high=high, **fit_fields, **stats,
+                              reliability=c['reliability'], reason=c['reason'],
+                              qualification=families[sid]['r001']['scientific_qualification'])
+
+    ratios = []
+    for sid, a in estimates.items():
+        if a['category'] != 'associating':
+            continue
+        control = a['geometry'] + '_NONASSOC'
+        b = estimates[control]
+        R1['match_families'](families[sid], families[control])
+        logs = point([math.log(a[r]/b[r]) for r in REPLICAS])
+        ratios.append(dict(system_id=sid, control=control, estimate_ratio=a['eta']/b['eta'],
+                           paired_geomean=math.exp(logs['mean']), paired_ci_low=math.exp(logs['ci_low']),
+                           paired_ci_high=math.exp(logs['ci_high']),
+                           **{r: math.exp(logs[r]) for r in REPLICAS},
+                           **{f'family_{r}': families[sid][r]['e1_family'] for r in REPLICAS},
+                           sensitivity_low=a['sensitivity_low']/b['sensitivity_high'],
+                           sensitivity_high=a['sensitivity_high']/b['sensitivity_low'],
+                           reliability=a['reliability'], method=a['method']))
+    require(snapshot(r1) == before, 'R1 files changed during analysis')
+    output.mkdir(exist_ok=False)
+    (output / 'curves').mkdir()
+    (output / 'tail_stress').mkdir()
+    for sid, rows in curves.items():
+        write_csv(output / 'curves' / f'{sid}.csv', rows)
+    for sid, rows in measured.items():
+        write_csv(output / 'tail_stress' / f'{sid}.csv', rows)
+    for name, rows in (('viscosity', list(estimates.values())), ('ratios', ratios), ('fits', fit_rows),
+                       ('early_oscillations', early), ('input_manifest', manifests)):
+        write_csv(output / f'{name}.csv', rows)
+    provenance = dict(dataset_git_sha=subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
+                      units='epsilon*tau/sigma^3', temperature=1, timestep=.01,
+                      input_histories=len(manifests), source_sha256={
+                          p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in sorted(HERE.iterdir()) if p.suffix == '.txt' or
+                          p.name in ('choices.csv', 'tail_windows.csv')},
+                      r1_input_sha256=before, observations_per_estimate=3, df=2,
+                      quadrature='signed composite trapezoid at the measured lags',
+                      tail_fit='unweighted OLS of log positive G versus actual time')
+    (output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    print('PASS 69 signed integrations, 23 estimates, 15 paired enhancements, R1 bytes unchanged')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=ROOT / 'green_kubo_v1')
+    analyze(parser.parse_args().output)

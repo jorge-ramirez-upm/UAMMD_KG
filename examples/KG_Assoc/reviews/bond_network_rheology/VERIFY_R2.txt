@@ -1,0 +1,92 @@
+"""Verify the R2 fitted histories and compare one fixed-stretch tail model."""
+from pathlib import Path
+import math
+import runpy
+import statistics
+
+from scipy.special import gamma, gammaincc
+
+HERE = Path(__file__).resolve().parent
+R2 = runpy.run_path(str(HERE.parent/'rheology_green_kubo/ANALYZE.txt'))
+ROOT = R2['ROOT']
+R2_DIR = ROOT/'green_kubo_v1'
+OUT = ROOT/'green_kubo_verification_v1'
+REPS = R2['REPLICAS']
+CENTER = 'F04_N010_RP080'
+
+
+def close(a, b):
+    if not math.isclose(float(a),float(b),rel_tol=2e-12,abs_tol=1e-12):
+        raise ValueError(f'R2 summary mismatch: {a} vs {b}')
+
+
+def alternative(times, stress, base, cutoff, beta=.75):
+    if min(stress) <= 0:
+        raise ValueError('fixed-stretch fit requires positive stress')
+    slope, intercept = statistics.linear_regression([t**beta for t in times],list(map(math.log,stress)))
+    if slope >= 0:
+        raise ValueError('fixed-stretch fit requires negative slope')
+    tau = (-1/slope)**(1/beta)
+    amplitude = math.exp(intercept)
+    tail = amplitude*tau/beta*gamma(1/beta)*gammaincc(1/beta,(cutoff/tau)**beta)
+    rmse = math.sqrt(statistics.mean((math.log(g)-intercept-slope*t**beta)**2 for t,g in zip(times,stress)))
+    return dict(beta=beta, tau=tau, amplitude=amplitude, tail=tail,total=base+tail,log_rmse=rmse)
+
+
+def verify():
+    before = R2['snapshot'](R2_DIR)
+    table = R2['read_csv']
+    estimates = {r['system_id']:r for r in table(R2_DIR/'viscosity.csv')}
+    ratios = {r['system_id']:r for r in table(R2_DIR/'ratios.csv')}
+    manifest = {(r['system_id'],r['replica']):r for r in table(R2_DIR/'input_manifest.csv')}
+    old_fits = {(r['system_id'],r['history']):r for r in table(R2_DIR/'fits.csv') if r['variant']=='primary'}
+    verified, sensitivity = [], []
+    for suffix in ('EE08_EA08','EE08_EA10','EE12_EA04'):
+        sid = f'{CENTER}_{suffix}'
+        control = f'{CENTER}_NONASSOC'
+        est, ctrl = estimates[sid], estimates[control]
+        record = ratios[sid]
+        rows = table(R2_DIR/'tail_stress'/f'{sid}.csv')
+        time = [float(r['time']) for r in rows]
+        start,end,cutoff = (float(est[k]) for k in ('start','end','cutoff'))
+        indices = [R2['lag_index'](time,v) for v in (start,end)]
+        paired = {}
+        for history in ('mean',*REPS):
+            g = [float(r[history]) for r in rows]
+            result = R2['fit'](time,g,R2['integrate'](time,g),start,end,cutoff)
+            old = old_fits[sid,history]
+            for key in ('total','tau','tail','numerical','amplitude'):
+                close(result[key], old[key])
+            close(result['total'],est['eta' if history=='mean' else history])
+            if history in REPS:
+                for key in ('e1_family','e1_sha256','e1_parent'):
+                    if manifest[sid,history][key] != manifest[control,history][key]:
+                        raise ValueError('E1 match differs')
+                paired[history] = result['total']/float(ctrl[history])
+                close(paired[history],record[history])
+            if suffix != 'EE08_EA08' and history=='mean':
+                a,b = indices
+                fit = alternative(time[a:b+1],g[a:b+1],result['numerical'],cutoff)
+                sensitivity.append(dict(system_id=sid,start=start,end=end,cutoff=cutoff,
+                                        numerical=result['numerical'],exponential_eta=result['total'],
+                                        exponential_log_rmse=result['log_rmse'],**fit,
+                                        change_fraction=fit['total']/result['total']-1))
+        log_stats = R2['point']([math.log(paired[r]) for r in REPS])
+        ratio = float(est['eta'])/float(ctrl['eta'])
+        close(ratio,record['estimate_ratio'])
+        fields = {f'paired_{key}':math.exp(log_stats[value]) for key,value in
+                  [('geomean','mean'),('ci_low','ci_low'),('ci_high','ci_high')]}
+        for key,val in fields.items():
+            close(val,record[key])
+        verified.append(dict(system_id=sid,**{r:float(est[r]) for r in REPS},
+                             estimate=float(est['eta']),ratio=ratio,**fields))
+    if R2['snapshot'](R2_DIR)!=before:
+        raise ValueError('R2 changed during verification')
+    OUT.mkdir(exist_ok=False)
+    R2['write_csv'](OUT/'verified_estimates.csv',verified)
+    R2['write_csv'](OUT/'terminal_sensitivity.csv',sensitivity)
+    print('PASS three pooled and nine independent fits, all paired intervals, R2 bytes unchanged')
+
+
+if __name__=='__main__':
+    verify()

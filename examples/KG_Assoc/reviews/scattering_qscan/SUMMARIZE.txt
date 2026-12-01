@@ -1,0 +1,116 @@
+"""Summarize measured crossings, bounds, and orientation sensitivity."""
+from collections import Counter, defaultdict
+import math
+from pathlib import Path
+import runpy
+
+HERE=Path(__file__).resolve().parent
+A=runpy.run_path(str(HERE/'QSCAN.txt'))
+OUT,DATA,Q=(A[k] for k in ('OUT','DATA','Q'))
+table,save,need=(A[k] for k in ('table','save','need'))
+R1=runpy.run_path(str(HERE.parent/'rheology_exploratory/ANALYZE.txt'))
+REPS=('r001','r002','r003')
+LEVEL=1/math.e
+RECROSS_MARGIN=.03
+STATES=('resolved','too_fast','too_slow','uncertain')
+
+
+def assess(time,values):
+    if values[0]<LEVEL:
+        return 'too_fast',''
+    for i,(before,after) in enumerate(zip(values,values[1:])):
+        if before>=LEVEL>after:
+            later=[v>LEVEL+RECROSS_MARGIN for v in values[i+2:]]
+            if any(a and b for a,b in zip(later,later[1:])):
+                return 'uncertain',''
+            return 'resolved',time[i]+(time[i+1]-time[i])*(before-LEVEL)/(before-after)
+    return 'too_slow',''
+
+
+def bounds(status,time):
+    return {'lower_bound':time[-1] if status=='too_slow' else '',
+            'upper_bound':time[0] if status=='too_fast' else ''}
+
+
+def mean_stats(values):
+    p=R1['point'](values)
+    return {k:p[k] for k in ('mean','sd','se','ci_low','ci_high')}
+
+
+def main():
+    grouped=defaultdict(lambda:defaultdict(list))
+    for r in table(OUT/'history_curves.csv'):
+        grouped[r['system_id'],r['frame'],r['q']][r['replica']].append(r)
+    need(len(grouped)==156,'q-scan scope differs')
+    diffusion={r['system_id']:r for r in table(DATA/'analysis/dynamics/com_transport_v1/system_metrics.csv')}
+    curves,results,individual,orientation=[],[],[],[]
+    for (sid,frame,q),group in sorted(grouped.items()):
+        g=group[REPS[0]]
+        time=[int(r['time']) for r in g]
+        origins=[int(r['origins']) for r in g]
+        need(time[0]==100 and time[-1]==900000 and q in Q and len(group)==3,'lag/q/history scope differs')
+        v,statuses,times=[],[],[]
+        key=dict(system_id=sid,frame=frame,q=q)
+        for rep in REPS:
+            rows=group[rep]
+            need([(int(r['time']),int(r['origins'])) for r in rows]==list(zip(time,origins)),
+                 'history lag grid differs')
+            fine=[float(r['Fs']) for r in rows]
+            status,t=assess(time,fine)
+            v.append(fine)
+            statuses.append(status)
+            times.append(t)
+            if rows[0]['Fs_7_axes']:
+                check=[float(r['Fs_7_axes']) for r in rows]
+                alt,t2=assess(time,check)
+                orientation.append(dict(**key,replica=rep,max_abs_difference=max(
+                                            abs(a-b) for a,b in zip(fine,check)),
+                                        first_lag_abs_difference=abs(fine[0]-check[0]),
+                                        status_4_axes=status,status_7_axes=alt,
+                                        relative_crossing_shift=abs(t2/t-1) if t!='' and t2!='' else ''))
+            individual.append(dict(**key,replica=rep,status=status,crossing=t,**bounds(status,time),
+                                   first_Fs=fine[0],last_Fs=fine[-1]))
+        mean_curve=[]
+        for i,t in enumerate(time):
+            values=[a[i] for a in v]
+            stats=mean_stats(values)
+            mean_curve.append(stats['mean'])
+            curves.append(dict(**key,time=t,origins=origins[i],**dict(zip(REPS,values)),**stats))
+        status,t=assess(time,mean_curve)
+        if any(s!=status for s in statuses):
+            status,t='uncertain',''
+        hist_stats=(mean_stats(times) if status=='resolved' else
+                    dict(mean='',sd='',se='',ci_low='',ci_high=''))
+        d=diffusion[sid]['D_mean'] if frame=='lab' else ''
+        estimate=1/(float(d)*float(q)**2) if d else ''
+        results.append(dict(**key,status=status,crossing_mean_curve=t,**bounds(status,time),
+                            **dict(zip(REPS,times)),**{f'{r}_status':s for r,s in zip(REPS,statuses)},
+                            history_mean=hist_stats['mean'],history_sd=hist_stats['sd'],
+                            history_se=hist_stats['se'],ci_low=hist_stats['ci_low'],ci_high=hist_stats['ci_high'],
+                            first_Fs_mean=mean_curve[0],last_Fs_mean=mean_curve[-1],
+                            R4_D=d,diffusion_prediction=estimate,
+                            measured_over_diffusion=t/estimate if t!='' and estimate!='' else ''))
+    counts=[]
+    for frame in ('lab','relative'):
+        for q in Q:
+            names=Counter(r['status'] for r in results if r['frame']==frame and r['q']==q)
+            counts.append(dict(frame=frame,q=q,**{s:names[s] for s in STATES}))
+    scales=[]
+    lookup={(r['system_id'],r['q']):r for r in results if r['frame']=='lab'}
+    for sid in sorted(diffusion):
+        for small,large in zip(Q[:3],Q[1:4]):
+            a,b=(lookup[sid,q] for q in (small,large))
+            x,y=a['crossing_mean_curve'],b['crossing_mean_curve']
+            scales.append(dict(system_id=sid,q_small=small,q_large=large,
+                               status_small=a['status'],status_large=b['status'],
+                               exponent=math.log(x/y)/math.log(float(large)/float(small))
+                               if x!='' and y!='' else ''))
+    save(OUT/'q_scaling.csv',scales)
+    for name,value in [('curves',curves),('relaxation',results),('history_relaxation',individual),
+                       ('orientation_check',orientation),('resolution_counts',counts)]:
+        save(OUT/f'{name}.csv',value)
+    print('PASS 156 ensemble cases and 468 history-level classifications')
+
+
+if __name__=='__main__':
+    main()

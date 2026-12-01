@@ -1,0 +1,120 @@
+"""Rendering helpers for the four R3 figures."""
+import csv
+import matplotlib
+matplotlib.use('Agg')
+from matplotlib import pyplot as plt
+import numpy as np
+
+CENTER = 'F04_N010_RP080_'
+
+
+def records(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def vector(rows, field):
+    return np.array([float(r[field]) if r[field] else np.nan for r in rows])
+
+
+def group(rows, vary):
+    keep = ('Ee','8') if vary=='Ea' else ('Ea','4')
+    return sorted([r for r in rows if r['system_id'].startswith(CENTER) and r[keep[0]]==keep[1]],
+                  key=lambda r:float(r[vary]))
+
+
+def lifetime(ax, rows, cfg):
+    group_rows = group(rows,'Ea')
+    x = vector(group_rows,'Ea')
+    y = vector(group_rows,'lifetime_1e')
+    low,high = (vector(group_rows,'lifetime_1e_'+suffix) for suffix in ('lo','hi'))
+    ax.plot(x,y,marker='o',ls=cfg['LINE_STYLE'],color=cfg['COLORS'][0],
+            label=r'Incident-bond $1/e$ survival time')
+    for a,l,h in zip(x,low,high):
+        if l > 0:
+            ax.vlines(a,l,h,color=cfg['COLORS'][0],alpha=.65)
+    ax.plot(x, y[0]*vector(group_rows,'predicted_Ea_ratio'),'--',color=cfg['COLORS'][1],
+            label=r'Fixed-distance prediction $propto 1/q$ (scaled at $E_a=4$)')
+    ax.set(yscale='log',xlabel=r'$E_a$ [$\epsilon$]',ylabel=r'Bond lifetime [$\tau$]',
+           xticks=x,title=r'Bond lifetime at fixed $E_e=8$')
+    ax.legend(loc=cfg['LEGEND'],frameon=False)
+
+
+def survival(axes, rows, cfg):
+    all_curves = records(cfg['DATA']/'central_survival.csv')
+    for ax,param in zip(axes,('Ea','Ee')):
+        for idx,r in enumerate(group(rows,param)):
+            one = [p for p in all_curves if p['system_id']==r['system_id']]
+            x = vector(one,'life')
+            color = cfg['COLORS'][idx]
+            ax.plot(x,vector(one,'mean'),color=color,ls=cfg['LINE_STYLE'],
+                    label=f"{param}={r[param]}")
+            ax.fill_between(x,vector(one,'min_replica'),vector(one,'max_replica'),color=color,alpha=.13)
+        ax.axhline(1/np.e,color='.45',ls=':',lw=.8)
+        ax.set(xscale='log',xlabel=r'Bond age [$\tau$]',ylabel='Survival',
+               title='Activation series' if param=='Ea' else 'Association energy series')
+        ax.legend(loc=cfg['LEGEND'],frameon=False)
+
+
+def structure(axes, rows, cfg):
+    for col,param in enumerate(('Ea','Ee')):
+        series = group(rows,param)
+        x = vector(series,param)
+        for j,(key,label) in enumerate((('occupied_fraction','Occupied sticker fraction'),
+              ('largest_fraction','Largest component / stars'),('intra_fraction','Intrastar fraction of bonds'))):
+            ax = axes[j,col]
+            mean = vector(series,key)
+            lo,hi = (vector(series,key+s) for s in ('_lo','_hi'))
+            ax.errorbar(x,mean,yerr=[mean-lo,hi-mean],marker='o',ls=cfg['LINE_STYLE'],
+                        capsize=2.5,color=cfg['COLORS'][col])
+            ax.set(xticks=x,ylabel=label)
+            if j==0:
+                ax.set_title('Activation series' if param=='Ea' else 'Association energy series')
+            if j==2:
+                ax.set_xlabel(param+r' [$\epsilon$]')
+
+
+def comparison(axes,rows,cfg):
+    for ax,param in zip(axes,('Ea','Ee')):
+        series = group(rows,param)
+        x = vector(series,param)
+        baseline = next(r for r in series if r['Ea']=='4' and r['Ee']=='8')
+        for j,(key,label) in enumerate((('lifetime_1e','Bond lifetime'),('stress_crossing_mean_curve','Stress threshold time'),
+                                       ('eta','Viscosity'))):
+            y = vector(series,key)/float(baseline[key])
+            ax.plot(x,y,marker='o',color=cfg['COLORS'][j],ls=cfg['LINE_STYLE'],label=label)
+            if key=='eta':
+                for a,b,r in zip(x,y,series):
+                    if r['viscosity_reliability']=='poorly constrained':
+                        ax.scatter(a,b,s=70,facecolors='white',edgecolors=cfg['COLORS'][j],zorder=5)
+        ax.set(yscale='log',xticks=x,xlabel=param+r' [$\epsilon$]',ylabel='Ratio to Ee=8, Ea=4',
+               title='Activation series' if param=='Ea' else 'Association energy series')
+        ax.legend(loc=cfg['LEGEND'],frameon=False)
+
+
+def render(path,cfg):
+    plt.rcParams.update({'font.family':cfg['FONT'],'font.size':cfg['FONT_SIZE'],'pdf.fonttype':42})
+    name = cfg['MODE']
+    nr,nc = {'bond_lifetime_vs_Ea':(1,1),'bond_survival':(1,2),
+             'network_structure':(3,2),'kinetics_stress_viscosity':(1,2)}[name]
+    fig,axes=plt.subplots(nr,nc,squeeze=False,figsize=cfg['SIZE'],layout='constrained')
+    rows = records(cfg['DATA']/'comparison.csv')
+    if name=='bond_lifetime_vs_Ea':
+        lifetime(axes[0,0],rows,cfg)
+        note = 'Bars show nominal 95% history intervals where wholly positive.'
+    elif name=='bond_survival':
+        survival(axes[0],rows,cfg)
+        note = 'Lines: mean of the three history survival curves. Shading: replica range.'
+    elif name=='network_structure':
+        structure(axes,rows,cfg)
+        note = 'Bars: nominal 95% history intervals. Components use the simple interstar graph.'
+    else:
+        comparison(axes[0],rows,cfg)
+        note = 'Stress scale: first downward crossing of G=0.01. Open viscosity markers: poorly constrained tails.'
+    for ax in axes.flat:
+        ax.grid(alpha=.17)
+    fig.supxlabel(note,fontsize=8)
+    for ext in cfg['FORMATS']:
+        metadata = {'CreationDate':None,'ModDate':None} if ext=='pdf' else None
+        fig.savefig(path.with_suffix('.'+ext),dpi=cfg['DPI'],metadata=metadata)
+    plt.close(fig)

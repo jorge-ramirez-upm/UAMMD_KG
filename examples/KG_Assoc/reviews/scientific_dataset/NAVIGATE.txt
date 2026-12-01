@@ -1,0 +1,238 @@
+"""Create or verify the canonical navigation view. Requires Python 3 only."""
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import json
+from pathlib import Path
+import re
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+DEFAULT = REPO / 'data'
+ANALYSES = ('rheology', 'topology', 'dynamics', 'figures')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    with Path(path).open('rb') as stream:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            sha.update(chunk)
+        return sha.hexdigest()
+
+
+def read(path):
+    return json.loads(Path(path).read_text())
+
+
+def rows(name):
+    with (HERE / 'manifests' / (name + '.csv')).open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def add(links, name, target):
+    relative = Path(name)
+    target = Path(target)
+    require(not relative.is_absolute() and '..' not in relative.parts and relative.parts,
+            f'invalid canonical name: {relative}')
+    require(target.is_absolute() and target.resolve(strict=True) == target,
+            f'original target redirected: {target}')
+    require(relative not in links or links[relative] == target, f'link collision: {relative}')
+    links[relative] = target
+
+
+def contract():
+    for line in (HERE / 'MANIFESTS.sha256').read_text().splitlines():
+        checksum, name = line.split('  ')
+        require(digest(HERE / name) == checksum, f'published manifest changed: {name}')
+    system_rows = rows('systems')
+    systems = {s['system_id']: s for s in system_rows}
+    require(len(systems) == len(system_rows) == 23, 'expected 23 unique systems')
+    trajectories = rows('trajectories')
+    expected = {(sid, f'r{r:03d}') for sid in systems for r in (1, 2, 3)}
+    keys = [(r['system_id'], r['replica']) for r in trajectories]
+    require(len(keys) == len(expected) == 69 and set(keys) == expected, 'trajectory keys differ')
+    counts = Counter(r['category'] for r in trajectories)
+    require(counts == {'associating': 45, 'nonassociating': 24}, 'category counts differ')
+    originals = {r['original_directory'] for r in trajectories}
+    require(len(originals) == 69, 'original production directories collide')
+    links = {}
+    checked = {}
+    plans = {}
+
+    def pin(path, expected_hash):
+        if path not in checked:
+            checked[path] = digest(path)
+        require(checked[path] == expected_hash, f'published SHA256 differs: {path}')
+
+    for r in trajectories:
+        system = systems[r['system_id']]
+        category, geometry, replica = r['category'], system['geometry'], r['replica']
+        name = r['system_id'] if category == 'associating' else geometry
+        canonical = f'production/{category}/{name}'
+        family = f'{geometry}/{replica}'
+        require(re.fullmatch(r'F\d{2}_N\d{3}_RP\d{3}', geometry)
+                and category == system['category'] and r['e1_family'] == family
+                and system['expected_replicas'] == '3'
+                and r['timestep'] == system['timestep'] == '0.01'
+                and canonical == system['canonical_system_directory']
+                and r['canonical_directory'] == f'{canonical}/{replica}'
+                and int(r['end_step']) - int(r['start_step']) == 100000000
+                and r['production_steps'] == r['stress_samples'] == '100000000'
+                and r['lag_bins'] == '195' and r['numerical_validation'] == 'valid'
+                and r['completion'] == 'uninterrupted_complete',
+                f'manifest inconsistency: {name}/{replica}')
+        original = Path(r['original_directory'])
+        add(links, r['canonical_directory'], original)
+        receipt_path = original / 'validated.json'
+        require(str(receipt_path) == r['receipt'], f'receipt path differs: {original}')
+        pin(r['receipt'], r['receipt_sha256'])
+        receipt = read(receipt_path)
+        hashes = json.loads(r['output_sha256'])
+        require(receipt['output_sha256'] == {str(original / name): sha for name, sha in hashes.items()}
+                and receipt['identity']['history_sha256'] == r['history_sha256']
+                and read(original / 'validated_binding.json') ==
+                {'receipt': 'validated.json', 'sha256': r['receipt_sha256']},
+                f'receipt binding differs: {original}')
+        for filename, info in receipt['numerical']['endpoint']['files'].items():
+            path = original / filename
+            require(path.is_file() and not path.is_symlink()
+                    and path.stat().st_size == info['size'] and hashes[filename] == info['sha256'],
+                    f'output inventory differs: {path}')
+
+        plan_path = r['activation_plan']
+        pin(plan_path, r['plan_sha256'])
+        if plan_path not in plans:
+            plans[plan_path] = {(h['system'], h['replica']): h for h in read(plan_path)['histories']}
+        history = plans[plan_path][r['system_id'], int(replica[1:])]
+        require(history['history_sha256'] == r['history_sha256']
+                and history['output_prefix'] == str(original / 'run')
+                and history['command'] == json.loads(r['command'])
+                and history['executable_sha256'] == json.loads(r['executable_sha256']),
+                f'approved trajectory differs: {original}')
+        pin(r['approval'], r['approval_sha256'])
+        pin(r['e1_acceptance'], r['acceptance_sha256'])
+        e1 = read(r['e1_acceptance'])['families'][int(replica[1:]) - 1]
+        require((e1['state'], e1['state_sha256']) == (r['e1_parent'], r['e1_sha256']),
+                f'E1 acceptance differs: {family}')
+        pin(r['e1_parent'], r['e1_sha256'])
+        pin(r['initial_configuration'], r['initial_configuration_sha256'])
+        add(links, f'initial/{geometry}/initial.lammpsdat', r['initial_configuration'])
+        add(links, f'equilibration/E1/{family}', Path(r['e1_parent']).parent)
+        if category == 'associating':
+            prefix = r['e2_parent_prefix']
+            parent = history['accepted_parent']
+            require(r['production_initialization'] == prefix + '.restart.lammpsdat'
+                    and (prefix, r['e2_acceptance'], r['e2_acceptance_sha256'],
+                         r['initialization_sha256'], r['e2_associations_sha256']) ==
+                    (parent['prefix'], parent['acceptance'], parent['acceptance_sha256'],
+                     parent['snapshot_sha256'], parent['chemistry_sha256']), f'E2 parent differs: {name}')
+            pin(r['e2_acceptance'], r['e2_acceptance_sha256'])
+            pin(prefix + '.assoc_restart', r['e2_associations_sha256'])
+            add(links, f'equilibration/E2/{name}/{replica}', Path(prefix).parent)
+        else:
+            require(not r['e2_parent_prefix'] and r['production_initialization'] == r['e1_parent']
+                    and history['accepted_parent'] == e1,
+                    f'direct E1 initialization differs: {family}')
+        pin(r['production_initialization'], r['initialization_sha256'])
+
+    for entry in rows('evidence'):
+        add(links, entry['canonical_path'], entry['original_path'])
+    add(links, 'README.md', HERE / 'README.md')
+    add(links, 'manifests', HERE / 'manifests')
+    return links, counts
+
+
+def view(root, links, create):
+    require(root.is_absolute() and root.resolve() == root and root != REPO
+            and (root == DEFAULT or REPO not in root.parents) and root not in REPO.parents,
+            f'use the default data directory or a dedicated root outside the repository: {root}')
+    require(root.parent.is_dir(), f'missing root parent: {root.parent}')
+    folders = {Path('.'), Path('analysis'), *(Path('analysis') / name for name in ANALYSES)}
+    folders.update(parent for link in links for parent in link.parents)
+    require(not links.keys() & folders, 'managed directory and link collision')
+    marker = root / '.navigation-view'
+    ignore = root / '.gitignore'
+    ignore_text = '*\n'
+    marker_text = 'AssociatingPolymers scientific navigation view\n'
+    if root.exists():
+        require(marker.is_file() and not marker.is_symlink() and marker.read_text() == marker_text,
+                f'existing directory belongs to something else: {root}')
+    if ignore.exists() or ignore.is_symlink():
+        require(ignore.is_file() and not ignore.is_symlink() and ignore.read_text() == ignore_text,
+                f'unexpected local Git ignore file: {ignore}')
+    else:
+        require(create, f'missing local Git ignore file: {ignore}')
+    for folder in sorted(folders):
+        path = root / folder
+        require(not path.is_symlink(), f'unexpected managed directory link: {path}')
+        if path.exists():
+            require(path.is_dir(), f'expected directory: {path}')
+            if folder == Path('analysis') or Path('analysis') in folder.parents:
+                continue
+            for child in path.iterdir():
+                rel = child.relative_to(root)
+                require(child in (marker, ignore) or rel in folders or rel in links,
+                        f'unexpected path: {child}')
+        else:
+            require(create, f'missing directory: {path}')
+    for name, target in links.items():
+        path = root / name
+        if path.is_symlink():
+            require(path.readlink() == target and path.resolve(strict=True) == target,
+                    f'broken or redirected link: {path}')
+        else:
+            require(create and not path.exists(), f'link missing or collides: {path}')
+    if create:
+        if not root.exists():
+            root.mkdir()
+            with marker.open('x') as stream:
+                stream.write(marker_text)
+        if not ignore.exists():
+            with ignore.open('x') as stream:
+                stream.write(ignore_text)
+        for folder in sorted(folders, key=lambda p: (len(p.parts), p)):
+            (root / folder).mkdir(exist_ok=True)
+        for name, target in sorted(links.items()):
+            path = root / name
+            if not path.is_symlink():
+                path.symlink_to(target, target_is_directory=target.is_dir())
+        view(root, links, False)
+
+
+def signatures(links):
+    # Track linked originals and their immediate entries without following any
+    # symlink or re-reading trajectory payloads.
+    sources = set(links.values())
+    sources.update(child for path in links.values() if path.is_dir() for child in path.iterdir())
+    result = {}
+    for path in sources:
+        stat = path.lstat()
+        result[str(path)] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('create', 'check'))
+    parser.add_argument('--root', type=Path, default=DEFAULT)
+    args = parser.parse_args()
+    links, counts = contract()
+    if args.action == 'create':
+        before = signatures(links)
+        view(args.root.absolute(), links, True)
+        require(signatures(links) == before, 'original identities changed during view creation')
+        print(f'PASS {len(before)} original signatures unchanged during view creation')
+    else:
+        view(args.root.absolute(), links, False)
+    print(f'PASS {args.root}: {counts["associating"]} associating, '
+          f'{counts["nonassociating"]} nonassociating, {len(links)} managed links, zero broken links')
+
+
+if __name__ == '__main__':
+    main()

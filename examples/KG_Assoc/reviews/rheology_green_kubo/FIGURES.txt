@@ -1,0 +1,78 @@
+"""Generate and render the seven editable Green–Kubo figure entry points."""
+import argparse
+from pathlib import Path
+from pprint import pformat
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3] / 'data/analysis/rheology'
+TEMPLATE = '''"""Regenerate {name}.pdf and .png with python3 {name}.py.
+
+Reads ../viscosity.csv and, as applicable, ../curves/<system>.csv and
+../tail_stress/<system>.csv. Lag uses tau and viscosity uses epsilon*tau/sigma^3.
+Cumulative plots retain the signed integrals. Fit plots mask nonpositive G only
+on the log panel and display signed G separately. See PANELS or SYSTEM for IDs.
+"""
+from pathlib import Path
+from plot_r2 import render
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+ANALYSIS_VERSION = {version!r}
+TITLE = {title!r}
+PANELS = {panels}
+SYSTEM = {system!r}
+SIZE = {size!r}
+COLUMNS = 2
+X_LIMITS = {xlim!r}
+G_LIMITS = (1.e-5, .12)
+SIGNED_LIMITS = None
+COLORS = ('#2166ac', '#d35f18', '#008878', '#a25099', '#956d01')
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+LEGEND = 'best'
+LEGEND_SIZE = 8
+FORMATS = ('pdf', 'png')
+DPI = 170
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def figures(output):
+    if output.parent != ROOT or output.resolve(strict=True) != output:
+        raise ValueError('use a real canonical R2 output')
+    central = 'F04_N010_RP080'
+    energy = [(f'{central}_EE{e:02d}_EA04', f'Ee={e}') for e in (4,6,8,10,12)]
+    kinetics = [(f'{central}_EE08_EA{a:02d}', f'Ea={a}') for a in (4,6,8,10)]
+    representative = [(g, [(g+'_NONASSOC','Control'), (g+'_EE08_EA04','Ee=8, Ea=4')], None)
+                      for g in ('F04_N010_RP020',central,'F04_N040_RP080','F06_N010_RP080')]
+    entries = [
+        ('cumulative_vs_Ee','Central geometry at fixed Ea=4',
+         [('Energy series',energy,None),('Direct estimates',energy[:-1],(-8,430))], '',(11,4.4)),
+        ('cumulative_vs_Ea','Central geometry at fixed Ee=8',
+         [('Activation series',kinetics,None),('Direct estimates',kinetics[:2],(-8,270))], '',(11,4.4)),
+        ('association_vs_control','Representative geometry-matched comparisons',representative,'',(10.5,7)),
+        ('viscosity_summary','',[],'',(13,7)),
+    ]
+    for suffix in ('EE08_EA08','EE08_EA10','EE12_EA04'):
+        sid = central+'_'+suffix
+        entries.append(('tail_'+suffix,'',[],sid,(8.6,9.4)))
+    folder = output/'figures'
+    folder.mkdir(exist_ok=False)
+    (folder/'plot_r2.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+    for name,title,panels,system,size in entries:
+        script = folder/f'{name}.py'
+        script.write_text(TEMPLATE.format(name=name,version=output.name,title=title,
+                                          panels=pformat(panels,width=90),system=system,size=size,
+                                          xlim=(7000, 900000) if system else (.01,900000)))
+        subprocess.run([sys.executable,str(script)],check=True)
+    print(f'PASS {len(entries)} editable PDF/PNG figures')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=ROOT/'green_kubo_v1')
+    figures(parser.parse_args().output.absolute())

@@ -1,0 +1,61 @@
+"""Generate five editable specified-q scattering figures from derived CSVs."""
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+S=runpy.run_path(str(HERE/'SUMMARIZE.txt'))
+OUT=S['OUT']
+CENTER='F04_N010_RP080'
+SCRIPT='''"""Regenerate the {name} PNG and PDF with python3 {name}.py.
+Reads ../central_curves.csv and ../relaxation.csv. The magnitude strings
+are in inverse sigma; lag times and crossing bounds are in tau.
+"""
+from pathlib import Path
+from plot_qscan import render
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+MODE = {name!r}
+Q = ('0.01', '0.0333', '0.1', '0.333', '1.0', '3.33')
+EA = {ea!r}
+EE = {ee!r}
+SLOW = (EA[-2], EA[-1], EE[-1])
+SIZE = {size!r}
+COLORS = ('#2166ac', '#d26322', '#008674', '#924c96', '#836400', '#252525')
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+LINE_STYLE = '-'
+LINE_WIDTH = 1.4
+LEGEND = 'best'
+LEGEND_SIZE = 7
+X_LIMITS = None
+Y_LIMITS = None
+DPI = 165
+FORMATS = ('pdf', 'png')
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def main():
+    S['save'](OUT/'central_curves.csv',[r for r in S['table'](OUT/'curves.csv')
+                                       if r['system_id'].startswith(CENTER)])
+    ea=[(CENTER+f'_EE08_EA{x:02d}',f'Ea={x}') for x in (4,6,8,10)]
+    ee=[(CENTER+f'_EE{x:02d}_EA04',f'Ee={x}') for x in (4,6,8,10,12)]
+    folder=OUT/'figures'
+    folder.mkdir()
+    (folder/'plot_qscan.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+    for name,size in (('scattering_vs_Ea',(12,7)),('scattering_vs_Ee',(12,7)),
+                      ('relaxation_vs_q',(10.8,4.85)),('diffusion_comparison',(10.8,4.7)),
+                      ('lab_vs_relative',(10.5,9.3))):
+        script=folder/f'{name}.py'
+        script.write_text(SCRIPT.format(name=name,ea=ea,ee=ee,size=size))
+        subprocess.run([sys.executable,str(script)],check=True)
+    print('PASS five editable specified-q figures')
+
+
+if __name__=='__main__':
+    main()

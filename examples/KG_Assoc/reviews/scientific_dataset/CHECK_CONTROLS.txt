@@ -1,0 +1,36 @@
+"""Recheck the accepted E1 triplets, actual stress grid, and zero-chemistry trace."""
+from pathlib import Path
+import runpy
+import sys
+
+reviews = Path('examples/KG_Assoc/reviews').resolve()
+runpy.run_path(str(reviews / 'production_activation_20261026/CPU_GUARD.txt'))['guard']()
+qualification = reviews / 'e1_qualification_20261119/QUALIFY.txt'
+runpy.run_path(str(qualification), run_name='__main__')
+driver = runpy.run_path(str(reviews / 'nonassoc_activation_20261119/DRIVER.txt'))
+_, plan = driver['published']()
+sys.path.insert(0, str(reviews.parent / 'analysis'))
+from analyze_p42_rheology_pilot import read_stress_correlator
+
+for row in driver['exact_rows'](plan):
+    prefix = row['output_prefix']
+    print('Checking numerical trace', prefix, flush=True)
+    receipt = driver['c'].load_json(Path(prefix).parent / 'validated.json')
+    numerical = receipt['numerical']
+    require = driver['require']
+    require(driver['R']['zero_chemistry'](row) == numerical['chemistry_trace'],
+            'control chemistry/final snapshot replay differs')
+    meta, bins = read_stress_correlator(prefix + '.stress_correlator')
+    samples = row['steps']
+    grid = [(j * .01, samples - j) for j in range(16)]
+    for level in range(1, 39):
+        support = samples // 2**level
+        grid.extend((j * 2**level * .01, support - j) for j in range(8, 16) if support > j)
+    require(meta['stress_samples'] == numerical['stress_samples'] == samples
+            and meta['support_mode'] == 'exact_n_pairs'
+            and numerical['six_channel_normalization'] == 'existing_P4_reader_pass'
+            and len(bins) == len(grid) == numerical['lag_bins'] == 195
+            and all(abs(b['time'] - lag) < 1e-8 and b['n_pairs'] == count
+                    for b, (lag, count) in zip(bins, grid))
+            and numerical['endpoint']['event_count'] == 0, 'control stress/event contract differs')
+print('PASS 24 direct E1 families, zero-chemistry traces, final snapshots and exact stress grids')

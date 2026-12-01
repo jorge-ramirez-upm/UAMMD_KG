@@ -1,0 +1,135 @@
+// CPU streaming reader using the authenticated R3 event grammar.
+#define main r3_scanner_main
+#include "SCAN.txt"
+#undef main
+
+struct Episode {
+  int reference = 0;
+  int birth = -1;
+  int active = 0;
+  long long returns = 0;
+};
+
+int main(int argc, char** argv) try {
+  check(argc == 4, "usage: scan initial-map events final-pairs");
+  std::ifstream input(argv[1]);
+  int start, end, atoms, stickers, initial;
+  check(bool(input >> start >> end >> atoms >> stickers >> initial), "missing initial state");
+  int duration = (end - start) / 100;
+  check(duration > 0 && (end-start) % 100 == 0, "invalid duration");
+  std::vector<int> molecule(atoms+1);
+  std::vector<Episode> episodes(atoms+1);
+  for (int i = 0; i < stickers; ++i) {
+    int a, mol;
+    check(bool(input >> a >> mol) && a > 0 && a <= atoms && mol > 0 && !molecule[a],
+          "invalid sticker map");
+    molecule[a] = mol;
+  }
+  for (int i = 0; i < initial; ++i) {
+    int a, b;
+    check(bool(input >> a >> b) && a > 0 && a < b && b <= atoms && molecule[a] &&
+          molecule[b] && !episodes[a].reference && !episodes[b].reference, "invalid initial pair");
+    episodes[a].reference = episodes[a].active = b;
+    episodes[b].reference = episodes[b].active = a;
+  }
+  auto valid = [&](Pair p) {
+    check(p.a > 0 && p.b > p.a && p.b <= atoms && molecule[p.a] &&
+          molecule[p.a]==p.mol_a && molecule[p.b] && molecule[p.b]==p.mol_b, "invalid event IDs");
+  };
+  std::vector<int> observed(duration+1), censored(duration+1);
+  long long creates=0, breaks=0, left_changed=0, changes=0, same_neighbor=0;
+  long long different_neighbor=0, intra_involved=0, returns_completed=0, returns_total=0;
+  auto attach = [&](int a, int b, int tick) {
+    auto& e = episodes[a];
+    check(!e.active, "sticker already occupied");
+    if (e.reference == b) {
+      ++e.returns;
+      ++returns_total;
+    } else {
+      if (e.reference) {
+        if (e.birth < 0) {
+          ++left_changed;
+        } else {
+          check(tick > e.birth, "zero-age completed episode");
+          ++observed[tick-e.birth];
+          ++changes;
+          returns_completed += e.returns;
+          const auto old_star = molecule[e.reference];
+          const auto new_star = molecule[b];
+          if (molecule[a] == old_star || molecule[a] == new_star) {
+            ++intra_involved;
+          } else if (old_star == new_star) {
+            ++same_neighbor;
+          } else {
+            ++different_neighbor;
+          }
+        }
+      }
+      e.reference = b;
+      e.birth = tick;
+      e.returns = 0;
+    }
+    e.active = b;
+  };
+  File events(argv[2]);
+  int previous=start;
+  for (auto e=next_event(events); e.type; e=next_event(events)) {
+    check(e.step > start && e.step >= previous && e.step <= end && e.step % 100 == 0,
+          "invalid event ordering");
+    previous=e.step;
+    auto p=e.pair;
+    valid(p);
+    if (e.type == 'C') {
+      attach(p.a,p.b,(e.step-start)/100);
+      attach(p.b,p.a,(e.step-start)/100);
+      ++creates;
+    } else {
+      check(episodes[p.a].active == p.b && episodes[p.b].active == p.a, "break of absent bond");
+      episodes[p.a].active=episodes[p.b].active=0;
+      ++breaks;
+    }
+  }
+  File final(argv[3]);
+  std::vector<bool> visited(atoms+1);
+  int final_count=0, left_remaining=0, right=0, right_unbound=0, never_seen=0;
+  while (char* cursor=final.next()) {
+    auto p=read_pair(cursor);
+    valid(p);
+    check(!visited[p.a] && episodes[p.a].active==p.b && episodes[p.b].active==p.a,
+          "mismatched final pairs");
+    visited[p.a]=visited[p.b]=true;
+    ++final_count;
+  }
+  check(final_count==initial+creates-breaks, "final bond accounting differs");
+  for (int i=1;i<=atoms;++i) {
+    if (!molecule[i]) {
+      continue;
+    }
+    auto& e=episodes[i];
+    check(bool(e.active)==visited[i], "final sticker coverage differs");
+    if (!e.reference) {
+      ++never_seen;
+    } else if (e.birth<0) {
+      ++left_remaining;
+    } else {
+      ++censored[duration-e.birth];
+      ++right;
+      right_unbound+=!e.active;
+    }
+  }
+  check(left_remaining+left_changed==2*initial, "unknown-age accounting differs");
+  check(changes==same_neighbor+different_neighbor+intra_involved, "change classification differs");
+  check(returns_total+changes+right==2*creates, "formation endpoint accounting differs");
+  for (int t=0;t<=duration;++t) {
+    if (observed[t] || censored[t]) {
+      std::cout << "L," << t << ',' << observed[t] << ',' << censored[t] << '\n';
+    }
+  }
+  std::cout << "S," << creates << ',' << breaks << ',' << changes << ',' << right << ','
+            << right_unbound << ',' << left_changed << ',' << left_remaining << ',' << never_seen
+            << ',' << returns_completed << ',' << returns_total << ',' << same_neighbor << ','
+            << different_neighbor << ',' << intra_involved << ',' << final_count << '\n';
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

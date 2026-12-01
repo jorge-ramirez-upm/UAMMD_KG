@@ -1,0 +1,129 @@
+"""Specified-q extension of the R5 all-origin COM phase autocorrelation."""
+from concurrent.futures import ThreadPoolExecutor
+import itertools
+import json
+from pathlib import Path
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from scipy.fft import rfft, irfft, next_fast_len
+
+HERE = Path(__file__).resolve().parent
+R5 = runpy.run_path(str(HERE.parent/'scattering_partner_exchange/SCATTER.txt'))
+R4, R3, DATA = (R5[k] for k in ('R4','R3','DATA'))
+table, save, need = (R5[k] for k in ('table','save','need'))
+OUT = DATA/'analysis/dynamics/com_self_scattering_qscan_v1'
+Q = ('0.01','0.0333','0.1','0.333','1.0','3.33')
+AXES = np.eye(3)
+DIAGONALS = np.array([(1,y,z) for y,z in itertools.product((-1,1),repeat=2)])/np.sqrt(3)
+ORIENTATIONS = DIAGONALS
+WEIGHTS = np.full(4,.25)
+CHECK_SYSTEMS = {'F04_N010_RP080_NONASSOC','F04_N010_RP080_EE08_EA04',
+                 'F04_N010_RP080_EE08_EA10','F04_N010_RP080_EE12_EA04'}
+FRAMES = R5['FRAMES']
+LAGS = R5['LAGS']
+
+
+def molecular_coordinates(positions, relative):
+    # R5's definition uses the unweighted instantaneous mean star displacement.
+    center = positions.mean(axis=1) if relative else None
+    return center-center[0] if relative else None
+
+
+def angular_curves(positions, lags, relative=False, orientations=ORIENTATIONS):
+    """Reuse the R5 sine/cosine FFT identity for projected continuous positions."""
+    n, stars, _ = positions.shape
+    lag = np.asarray(lags)
+    need(np.all((lag>=0)&(lag<n)), 'invalid phase autocorrelation lag')
+    center = molecular_coordinates(positions,relative)
+    padding = next_fast_len(2*n-1,real=True)
+    total = np.zeros((len(Q),len(orientations),len(lag)))
+    for start in range(0,stars,100):
+        xyz = np.ascontiguousarray(positions[:,start:start+100,:].transpose(2,1,0))
+        xyz -= xyz[:,:,0,None].copy()
+        if relative:
+            xyz -= center.T[:,None,:]
+        for j,direction in enumerate(orientations):
+            projected = sum(coefficient*axis for coefficient,axis in zip(direction,xyz) if coefficient)
+            for i,q in enumerate(Q):
+                phase = projected*float(q)
+                phase -= (2*np.pi)*np.rint(phase/(2*np.pi))
+                phase = phase.astype(np.float32)
+                power = np.zeros(padding//2+1)
+                for trig in (np.cos,np.sin):
+                    transformed = rfft(trig(phase),n=padding,axis=-1,workers=1)
+                    power += (transformed.real**2+transformed.imag**2).sum(axis=0,dtype=np.float64)
+                total[i,j] += irfft(power,n=padding,workers=1)[lag]
+    return total/((n-lag)*stars)
+
+
+def one(task):
+    row,auth,binary,scratch = task
+    sid,rep = row['system_id'],row['replica']
+    folder = DATA/row['canonical_directory']
+    need(folder.resolve()==Path(row['original_directory']),'canonical COM target changed')
+    pinned = {}
+    path = folder/'run.com_trajectory'
+    receipt = folder/'validated.json'
+    R3['pin'](receipt,row['receipt_sha256'],pinned)
+    record = json.loads(receipt.read_bytes())
+    expected = json.loads(row['output_sha256'])[path.name]
+    need(record['identity']['history_sha256']==auth['history_sha256']==row['history_sha256']
+         and record['output_sha256'][str(path.resolve())]==expected==auth['com_sha256']
+         and auth['receipt_sha256']==row['receipt_sha256'],'R4 COM identity differs')
+    R3['pin'](path,expected,pinned)
+    meta = R4['metadata_for'](path)
+    ids = meta['molecule_ids']
+    need(meta['origin_id']==str(folder.resolve()/'run') and meta['dt']==.01 and
+         meta['origin_step']==int(row['start_step']) and meta['cadence_steps']==10000 and
+         len(ids)==int(auth['stars']) and FRAMES==int(auth['frames']),'COM metadata differs')
+    raw = scratch/f'{sid}_{rep}.bin'
+    idfile = raw.with_suffix('.ids')
+    idfile.write_text(' '.join(map(str,ids)))
+    subprocess.run([str(binary),str(path),str(raw),str(idfile),str(meta['origin_step']),
+                    '10000',str(FRAMES)],check=True)
+    pos = np.memmap(raw,mode='r',dtype=np.float64,shape=(FRAMES,len(ids),3))
+    rows = []
+    for frame in ('lab','relative') if sid in R5['SLOW'] else ('lab',):
+        correlations = angular_curves(pos,LAGS,frame=='relative')
+        combined = np.einsum('qdt,d->qt',correlations,WEIGHTS)
+        reference = (0.6*combined+0.4*angular_curves(pos,LAGS,frame=='relative',AXES).mean(axis=1)
+                     if rep=='r001' and sid in CHECK_SYSTEMS else None)
+        need(np.isfinite(combined).all() and (abs(combined)<=1.000001).all(),'invalid phase averages')
+        rows.extend(dict(system_id=sid,replica=rep,frame=frame,q=q,time=int(lag)*100,
+                         origins=FRAMES-int(lag),stars=len(ids),Fs=value,Fs_7_axes=alternate)
+                    for q,values,alternates in zip(Q,combined,reference if reference is not None
+                                                   else [['']*len(LAGS)]*len(Q))
+                    for lag,value,alternate in zip(LAGS,values,alternates))
+    del pos
+    raw.unlink()
+    need(all(R3['signature'](p)==v for p,v in pinned.items()),'original changed during scattering')
+    print(sid,rep,'PASS',flush=True)
+    return rows
+
+
+def main():
+    need(not OUT.exists() and not OUT.is_symlink() and OUT.parent.resolve()==OUT.parent,
+         'need a fresh canonical q-scan directory')
+    auth = {(r['system_id'],r['replica']):r for r in table(R4['OUT']/'inputs.csv')}
+    manifest = table(DATA/'manifests/trajectories.csv')
+    need(len(auth)==len(manifest)==69 and manifest==table(R5['OUT']/'input_manifest.csv'),
+         'R4/R5 input inventories differ')
+    with TemporaryDirectory(prefix='kg-r5-qscan-') as name, ThreadPoolExecutor(max_workers=12) as pool:
+        scratch = Path(name)
+        binary = scratch/'read_com'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        str(HERE.parent/'molecular_transport/READ_COM.txt'),'-o',str(binary)],check=True)
+        results = list(pool.map(one,[(r,auth[r['system_id'],r['replica']],binary,scratch) for r in manifest]))
+    OUT.mkdir()
+    save(OUT/'history_curves.csv',[r for rows in results for r in rows])
+    save(OUT/'input_manifest.csv',manifest)
+    save(OUT/'orientations.csv',[dict(x=d[0],y=d[1],z=d[2],axis_weight=w)
+                                 for d,w in zip(ORIENTATIONS,WEIGHTS)])
+    print('PASS 69 laboratory histories and nine relative histories at six exact q values')
+
+
+if __name__=='__main__':
+    main()

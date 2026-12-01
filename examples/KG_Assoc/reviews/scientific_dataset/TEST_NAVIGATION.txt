@@ -1,0 +1,57 @@
+"""CPU-only checks of the real manifest, regeneration, and fail-closed behavior."""
+import os
+from pathlib import Path
+import runpy
+from tempfile import TemporaryDirectory
+
+here = Path(__file__).resolve().parent
+nav = runpy.run_path(str(here / 'NAVIGATE.txt'))
+links, _ = nav['contract']()
+view = nav['view']
+
+
+signatures = nav['signatures']
+
+
+def reject(root):
+    try:
+        view(root, links, True)
+    except (OSError, ValueError):
+        return
+    raise ValueError(f'accepted an unsafe tree: {root}')
+
+
+before = signatures(links)
+with TemporaryDirectory(prefix='kg-navigation-') as temp:
+    parent = Path(temp)
+    first, second = parent / 'first', parent / 'second'
+    for root in (first, second):
+        view(root, links, True)
+        view(root, links, False)
+    require = nav['require']
+    require(all(os.readlink(first / p) == os.readlink(second / p) == str(t)
+                for p, t in links.items()), 'regeneration differs')
+    analysis = first / 'analysis/rheology/result.csv'
+    analysis.write_text('example\n')
+    view(first, links, True)
+    require(analysis.read_text() == 'example\n', 'analysis file changed')
+    stranger = parent / 'existing'
+    stranger.mkdir()
+    reject(stranger)
+    require(not list(stranger.iterdir()), 'existing unmarked directory changed')
+    rogue = first / 'production/foreign'
+    rogue.mkdir()
+    reject(first)
+    rogue.rmdir()
+    replica = next(path for path in links if str(path).startswith('production/'))
+    link = first / replica
+    link.unlink()
+    link.symlink_to(parent / 'missing')
+    reject(first)
+    link.unlink()
+    link.mkdir()
+    reject(first)
+    require(link.is_dir() and not link.is_symlink(), 'existing replica directory changed')
+require(signatures(links) == before, 'original identities changed during regeneration tests')
+print(f'PASS 69 histories; {len(links)} exact links; reproducible roots; '
+      f'collision and broken-link rejection; {len(before)} original signatures unchanged')

@@ -1,0 +1,96 @@
+"""Generate seven colocated PDF, PNG and Python figure sets."""
+from collections import defaultdict
+import csv
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+T=runpy.run_path(str(HERE/'SUMMARIZE.txt'))
+SCAT,PART=T['SCAT'],T['PART']
+CENTER=T['CENTER']
+table,save=T['table'],T['save']
+TEMPLATE='''"""Regenerate both outputs with python3 {name}.py.
+
+Reads only the derived CSVs in this figure's parent directory. System IDs
+and selections are in SYSTEMS. Time is in tau and q in inverse sigma.
+"""
+from pathlib import Path
+from plot_r5 import render
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+MODE = {name!r}
+SYSTEMS = {systems!r}
+SIZE = {size!r}
+HARMONICS = (1, 4)
+X_LIMITS = None
+Y_LIMITS = None
+FONT = 'DejaVu Sans'
+FONT_SIZE = 10
+COLORS = ('#2166ac', '#d26322', '#008674', '#924c96', '#836400', '#252525')
+LEGEND = 'best'
+LEGEND_SIZE = 8
+LINE_STYLE = '-'
+DPI = 170
+FORMATS = ('pdf', 'png')
+
+if __name__ == '__main__':
+    render(Path(__file__).resolve(), globals())
+'''
+
+
+def support():
+    center=defaultdict(list)
+    with (PART/'survival.csv').open() as stream:
+        for r in csv.DictReader(stream):
+            if r['system_id'].startswith(CENTER):
+                center[r['system_id'],r['replica']].append((int(r['life']),float(r['survival'])))
+    grid=sorted({round(10**(i/80)) for i in range(481)})
+    rows=[dict(system_id=r['system_id'],kind='continuous',life=r['life'],mean=r['mean'],
+               low=r['min_replica'],high=r['max_replica'])
+          for r in table(T['DYN']/'bond_kinetics_v1/central_survival.csv')]
+    for sid in sorted({key[0] for key in center}):
+        histories=[center[sid,r] for r in T['REPS']]
+        indexes=[0]*3
+        for time in grid:
+            values=[]
+            for j,series in enumerate(histories):
+                while indexes[j]+1<len(series) and series[indexes[j]+1][0]<=time:
+                    indexes[j]+=1
+                if time>series[-1][0] and series[-1][1]>0:
+                    break
+                values.append(series[indexes[j]][1])
+            if len(values)==3:
+                rows.append(dict(system_id=sid,kind='partner',life=time,mean=statistics.mean(values),
+                                 low=min(values),high=max(values)))
+    save(PART/'central_survival.csv',rows)
+    save(SCAT/'central_curves.csv',[r for r in table(SCAT/'curves.csv') if r['system_id'].startswith(CENTER)])
+
+
+def main():
+    support()
+    ea=[CENTER+f'_EE08_EA{x:02d}' for x in (4,6,8,10)]
+    ee=[CENTER+f'_EE{x:02d}_EA04' for x in (4,6,8,10,12)]
+    slow=(ea[-2],ea[-1],ee[-1])
+    groups=(ea,ee)
+    for root,spec in (
+        (SCAT,[('scattering_vs_Ea',ea,(10.5,4.7)),('scattering_vs_Ee',ee,(10.5,4.7)),
+               ('wavevector_relaxation',groups,(11,4.85)),('lab_vs_relative',slow,(12,6.45))]),
+        (PART,[('bond_survival',groups,(10.7,4.75)),('partner_lifetime',groups,(10.6,4.65)),
+               ('dynamical_timescales',groups,(11,4.8))]),
+    ):
+        folder=root/'figures'
+        folder.mkdir()
+        (folder/'plot_r5.py').write_bytes((HERE/'PLOT.txt').read_bytes())
+        for name,systems,size in spec:
+            p=folder/f'{name}.py'
+            p.write_text(TEMPLATE.format(name=name,systems=systems,size=size))
+            subprocess.run([sys.executable,str(p)],check=True)
+    print('PASS seven editable scattering and lifetime figure sets')
+
+
+if __name__=='__main__':
+    main()

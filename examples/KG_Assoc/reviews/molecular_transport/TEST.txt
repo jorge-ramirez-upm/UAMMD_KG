@@ -1,0 +1,96 @@
+"""Focused CPU tests for COM transport, components, and figure regeneration."""
+from collections import Counter
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+HERE=Path(__file__).resolve().parent
+M=runpy.run_path(str(HERE/'MSD.txt'))
+C=runpy.run_path(str(HERE/'CLUSTERS.txt'))
+T=runpy.run_path(str(HERE/'TRANSPORT.txt'))
+
+
+class Tests(unittest.TestCase):
+    def test_fft_all_origins_and_periodic_crossings(self):
+        random=np.random.default_rng(42).normal(size=(57,3,3)).cumsum(axis=0)
+        random[:,0,0]+=np.arange(57)*12
+        lags=[1,3,19,32]
+        computed=M['squared_displacement'](random,lags)
+        brute=[np.square(random[k:]-random[:-k]).sum(axis=2).mean() for k in lags]
+        np.testing.assert_allclose(computed,brute,rtol=1e-12)
+        constant=np.ones((20,2,3))*412
+        np.testing.assert_allclose(M['squared_displacement'](constant,[1,5,16]),0.)
+
+    def test_diffusion_and_finite_time_mobility(self):
+        t=np.arange(100,500001,100)
+        direct=T['estimate'](t,6*.037*t+4)
+        self.assertTrue(direct['pass_late_window'])
+        self.assertAlmostEqual(direct['late_fit_D'],.037)
+        self.assertFalse(T['estimate'](t,t**.5)['pass_late_window'])
+
+    def test_cluster_weights_and_largest_ties(self):
+        counts=Counter({1:2,2:2,4:1})
+        largest=Counter({2:1,4:1})
+        rows, summary=C['histograms'](counts,largest,5,frames=2)
+        self.assertAlmostEqual(sum(r['number'] for r in rows),1.)
+        self.assertAlmostEqual(sum(r['star'] for r in rows),1.)
+        self.assertEqual((summary['isolated_fraction'],summary['finite_fraction']),(.2,.4))
+        self.assertAlmostEqual(summary['mean_finite_size'],4/3)
+        self.assertAlmostEqual(summary['star_weighted_finite_size'],1.5)
+        rows, summary=C['histograms'](Counter({1:10}),Counter({1:2}),5,frames=2)
+        self.assertEqual(rows[0]['finite_star'],1.)
+        self.assertEqual(summary['largest_fraction'],1-.8)
+
+    def test_production_and_prior_inputs(self):
+        self.assertEqual(len(M['table'](M['OUT']/'inputs.csv')),69)
+        for out in (M['OUT'],C['OUT']):
+            self.assertEqual(len(M['table'](out/'system_metrics.csv')),23)
+        r2=M['DATA']/'analysis/rheology/green_kubo_v1'
+        r1=r2.with_name('exploratory_v1')
+        published=HERE.parent/'rheology_green_kubo'
+        for name in ('viscosity.csv','fits.csv','ratios.csv'):
+            self.assertEqual((r2/name).read_bytes(),(published/name).read_bytes())
+        provenance=json.loads((r2/'provenance.json').read_text())
+        r2_code=runpy.run_path(str(published/'ANALYZE.txt'))
+        self.assertEqual(r2_code['snapshot'](r1),provenance['r1_input_sha256'])
+        for local,path in (('dynamics/bond_kinetics_v1/history.csv','kinetics_histories.csv'),
+                           ('dynamics/bond_kinetics_v1/systems.csv','kinetics_systems.csv'),
+                           ('topology/association_network_v1/history.csv','topology_histories.csv'),
+                           ('topology/association_network_v1/systems.csv','topology_systems.csv')):
+            self.assertEqual((M['DATA']/'analysis'/local).read_bytes(),
+                             (HERE.parent/'bond_network_rheology'/path).read_bytes())
+
+    def test_figure_regeneration(self):
+        for source,index in ((M['OUT'],4),(C['OUT'],2)):
+            figure_dir=source/'figures'
+            scripts={p.stem for p in figure_dir.glob('*.py')}-{'plot_r4'}
+            self.assertEqual(len(scripts),index)
+            with tempfile.TemporaryDirectory() as name:
+                root=Path(name)
+                for filename in ('curves','cluster_plot.csv','cluster_metrics.csv','Ea_distribution_distances.csv'):
+                    inp=source/filename
+                    if inp.is_dir():
+                        shutil.copytree(inp,root/filename)
+                    elif inp.is_file():
+                        shutil.copyfile(inp,root/filename)
+                shutil.copytree(figure_dir,root/'figures',
+                                ignore=shutil.ignore_patterns('*.pdf','*.png','__pycache__'))
+                for ext in ('pdf','png'):
+                    self.assertEqual(scripts,{p.stem for p in figure_dir.glob('*.'+ext)})
+                for script in sorted(scripts):
+                    subprocess.run([sys.executable,script+'.py'],cwd=root/'figures',check=True)
+                    for ext in ('pdf','png'):
+                        filename=f'{script}.{ext}'
+                        self.assertEqual((figure_dir/filename).read_bytes(),
+                                         (root/'figures'/filename).read_bytes(),filename)
+
+
+if __name__=='__main__':
+    unittest.main(verbosity=2)

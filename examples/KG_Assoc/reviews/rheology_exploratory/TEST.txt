@@ -1,0 +1,118 @@
+"""CPU tests, including clean-room figure regeneration using only derived CSVs."""
+import csv
+import hashlib
+import importlib.util
+import math
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE / 'ANALYZE.txt'))
+ROOT = A['ROOT'] / 'exploratory_v1'
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Tests(unittest.TestCase):
+    def test_estimator_and_signed_data(self):
+        parser = A['read_stress_correlator']
+        with TemporaryDirectory() as directory:
+            prefix = Path(directory) / 'run'
+            path = prefix.with_suffix('.stress_correlator')
+            prefix.with_suffix('.thermo.tsv').write_text('# T=2\n')
+            header = ('# stress_samples=2 step0_sampled=no stress_interval_steps=1 dt=0.01\n'
+                      '# time Gxy Gxz Gyz GNxy GNxz GNyz G n_pairs\n')
+            path.write_text(header + '0 10 -5 0 -30 0 0 0 2\n.01 -10 0 0 -30 0 0 -1.5 1\n')
+            _, rows = parser(str(path))
+            self.assertEqual([r['G'] for r in rows], [0., -1.5])
+            for invalid in ('-1.51', 'nan'):
+                path.write_text(header + f'.01 -10 0 0 -30 0 0 {invalid} 1\n')
+                with self.assertRaises(ValueError):
+                    parser(str(path))
+            with self.assertRaises(FileNotFoundError):
+                parser(str(path.with_name('missing.stress_correlator')))
+
+    def test_exact_grid(self):
+        rows = [dict(time=t, n_pairs=n) for t, n in A['grid']()]
+        A['check_grid'](rows)
+        self.assertEqual(rows[-1], dict(time=838860.8, n_pairs=1))
+        for key, delta in (('n_pairs', 1), ('time', 1)):
+            bad = [dict(row) for row in rows]
+            bad[-1][key] += delta
+            with self.assertRaises(ValueError):
+                A['check_grid'](bad)
+
+    def test_replica_and_matched_statistics(self):
+        p = A['point']([-2, 1, 4])
+        self.assertEqual((p['mean'], p['sd']), (1, 3))
+        self.assertAlmostEqual(p['ci_low'], 1 - 4.302652729749 * math.sqrt(3))
+        with self.assertRaises(ValueError):
+            A['point']([0, 1, float('nan')])
+        keys = A['REPLICAS']
+        left = {r: dict(e1_family=r, e1_parent=r, e1_sha256=r, system_id='s') for r in keys}
+        right = {r: dict(x) for r, x in left.items()}
+        A['match_families'](left, right)
+        right['r001']['e1_sha256'] = 'incorrect'
+        with self.assertRaises(ValueError):
+            A['match_families'](left, right)
+        def sample(values):
+            return {r: dict(path=r, metadata=dict(dt=.01, temperature=1, support_mode='exact_n_pairs'),
+                            rows=[dict(time=0, n_pairs=100, G=v)]) for r, v in zip(keys, values)}
+        delta = A['combine'](sample([1, 2, 3]), sample([2, 1, 1]))[0]
+        self.assertEqual([delta[r] for r in keys], [-1, 1, 2])
+        self.assertAlmostEqual(delta['mean'], 2/3)
+
+    def test_plot_masks(self):
+        folder = ROOT / 'figures/energy'
+        spec = importlib.util.spec_from_file_location('style', folder / 'plot_style.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        np = module.np
+        values = np.array([2, 0, 3, -2, 4])
+        cut = module.positive(values)
+        self.assertEqual(cut[[0, 2, 4]].tolist(), [2, 3, 4])
+        self.assertTrue(np.isnan(cut[[1, 3]]).all())
+        self.assertEqual(values.tolist(), [2, 0, 3, -2, 4])
+        self.assertEqual(module.positive_interval(np.array([1, 1, 0, 1]),
+                         np.array([1, -1, 1, 0]), np.array([2, 1, 2, 1])).tolist(),
+                         [True, False, False, False])
+
+    def test_existing_directory_refusal(self):
+        before = sha(ROOT / 'summary.csv')
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            A['analyze'](A['DATA'], ROOT)
+        self.assertEqual(sha(ROOT / 'summary.csv'), before)
+
+    def test_every_figure_regenerates_byte_identically(self):
+        with (ROOT / 'figures/index.csv').open() as stream:
+            index = list(csv.DictReader(stream))
+        scripts = {Path(row['script']) for row in index}
+        self.assertEqual(len(scripts), len(index))
+        self.assertEqual(len(scripts), 37)
+        for ext in ('.pdf', '.png'):
+            actual = {p.relative_to(ROOT) for p in (ROOT / 'figures').rglob('*' + ext)}
+            self.assertEqual(actual, {p.with_suffix(ext) for p in scripts})
+        original = {p.name: sha(p) for p in (ROOT / 'curves').glob('*.csv')}
+        with TemporaryDirectory() as temp:
+            isolated = Path(temp)
+            shutil.copytree(ROOT / 'curves', isolated / 'curves')
+            shutil.copytree(ROOT / 'figures', isolated / 'figures',
+                            ignore=shutil.ignore_patterns('*.png', '*.pdf', '__pycache__'))
+            for script in sorted(scripts):
+                subprocess.run([sys.executable, script.name], check=True, cwd=isolated / script.parent)
+                for ext in ('.pdf', '.png'):
+                    target = script.with_suffix(ext)
+                    self.assertEqual(sha(isolated / target), sha(ROOT / target), str(target))
+            self.assertEqual({p.name: sha(p) for p in (isolated / 'curves').glob('*.csv')}, original)
+        self.assertEqual({p.name: sha(p) for p in (ROOT / 'curves').glob('*.csv')}, original)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -1,0 +1,13 @@
+test_all_origin_phase_and_relative_against_direct_sums (__main__.Checks) ... ok
+test_every_figure_regenerates_without_original_inputs (__main__.Checks) ... ok
+test_exact_requested_q_and_isotropic_second_moments (__main__.Checks) ... ok
+test_production_case_counts_and_prior_r5 (__main__.Checks) ... ok
+test_resolution_classes_and_bounds (__main__.Checks) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 10.929s
+
+OK
+PASS /home/jramirez/UAMMD_KG/data: 45 associating, 24 nonassociating, 184 managed links, zero broken links
+PASS 37 prior R5 files match their pinned bytes
+PASS portable figure archive integrity and figure count

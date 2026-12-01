@@ -1,0 +1,25 @@
+{
+  "starting_git_sha": "24821c07a2741349ddabcbce0142889bbfdfacc4",
+  "q": [
+    "0.01",
+    "0.0333",
+    "0.1",
+    "0.333",
+    "1.0",
+    "3.33"
+  ],
+  "stride_tau": 100,
+  "last_lag_tau": 900000,
+  "laboratory_histories": 69,
+  "relative_histories": 9,
+  "input_manifest_sha256": "c3168dfde8f5478a29aa029028f8c007bd0b2c5dc836237054577034a699b757",
+  "r4_diffusion_sha256": "d0614ead9726c6f0941b4c49d630ffca808076a51c270b6d2ae29117c35e9f56",
+  "original_r5_relaxation_sha256": "4e73e7c22ba9a8b2c577854e2a2272854d499f1ce650896fa8394ab118c6d141",
+  "source_sha256": {
+    "FIGURES.txt": "b4025c7a4b9af4615e0774800ff530ff5d1ff249a55c63dcaacb074caab0eefc",
+    "PLOT.txt": "3449cd5f7e97de4c3639f5fc3b2529ff2da17a9ce3edca1b4b4cc850a0046b3f",
+    "QSCAN.txt": "2feaa3b884ab36730b972880723f5f9a6b76c519a266c7e00b1b9f1692a06a24",
+    "SUMMARIZE.txt": "fe2ee06cef44cac2f6e2bbadca7a005ac71828941bd7e2db2c2b9ede08665bbd",
+    "TEST.txt": "37543aaf68a7917af603a9beb82eae7f6d2098112a472f797f01fd93674b675b"
+  }
+}
