@@ -1,0 +1,12 @@
+test_collective_subtraction_and_crossing (__main__.Tests) ... ok
+test_cpu_figure_regeneration (__main__.Tests) ... ok
+test_exchange_rebinding_and_same_sweep_replacement (__main__.Tests) ... ok
+test_initial_unknown_age_never_becomes_incident_on_return (__main__.Tests) ... ok
+test_real_input_scope_and_previous_checks (__main__.Tests) ... ok
+test_scattering_all_origins_and_periodic_phases (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 12.363s
+
+OK
+PASS /home/jramirez/UAMMD_KG/data: 45 associating, 24 nonassociating, 184 managed links, zero broken links

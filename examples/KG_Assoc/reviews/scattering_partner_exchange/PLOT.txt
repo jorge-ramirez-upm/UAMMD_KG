@@ -1,0 +1,137 @@
+"""Matplotlib rendering of the seven R5 figures."""
+import csv
+import math
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(cfg,name):
+    with (cfg['DATA']/name).open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def n(rows,k):
+    return np.array([float(r[k]) if r[k] else np.nan for r in rows])
+
+
+def label(sid,j):
+    return sid.split('_')[-1-j][:2].title()+'='+str(int(sid.split('_')[-1-j][2:]))
+
+
+def axes_cfg(ax,cfg):
+    ax.grid(alpha=.18)
+    if cfg['X_LIMITS']:
+        ax.set_xlim(cfg['X_LIMITS'])
+    if cfg['Y_LIMITS']:
+        ax.set_ylim(cfg['Y_LIMITS'])
+
+
+def scatter_panel(ax,rows,cfg,systems,h,parameter=0,relative=False):
+    for i, sid in enumerate(systems):
+        for frame in ('lab','relative') if relative else ('lab',):
+            subset=[r for r in rows if r['system_id']==sid and int(r['harmonic'])==h and r['frame']==frame]
+            t,y,lo,hi=(n(subset,k) for k in ('time','mean','ci_low','ci_high'))
+            color=(cfg['COLORS'][int(frame=='relative')] if relative else cfg['COLORS'][i])
+            name=('Lab' if frame=='lab' else 'Relative') if relative else label(sid,parameter)
+            ax.plot(t,y,ls='--' if frame=='relative' else cfg['LINE_STYLE'],color=color,label=name)
+            ax.fill_between(t,lo,hi,color=color,alpha=.12)
+    ax.axhline(1/math.e,ls=':',color='.5',lw=.8)
+    ax.set(xscale='log',xlabel=r'Lag [$\tau$]',ylabel=r'$F_s(q,t)$')
+    ax.set_title((systems[0].split('RP080_')[1]+', ' if relative else '')+
+                 f"q = {float(subset[0]['q']):.3f} σ⁻¹")
+    ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def wavevectors(axes,cfg):
+    rows=read(cfg,'relaxation.csv')
+    for j,(ax,group) in enumerate(zip(axes,cfg['SYSTEMS'])):
+        for i,sid in enumerate(group):
+            r=[r for r in rows if r['system_id']==sid and r['frame']=='lab']
+            q,y,lo,hi,pred=(n(r,k) for k in ('q','crossing_mean_curve','ci_low','ci_high','diffusion_prediction'))
+            color=cfg['COLORS'][i]
+            ax.plot(q,y,marker='o',color=color,label=label(sid,j))
+            if np.isfinite(pred).any():
+                ax.plot(q,pred,ls=':',color=color,lw=1)
+            for x,a,b in zip(q,lo,hi):
+                if a>0:
+                    ax.vlines(x,a,b,color=color,alpha=.40)
+            for x,v in zip(q,y):
+                if not np.isfinite(v):
+                    ax.scatter(x,900000,marker='^',facecolors='none',edgecolors=color)
+        ax.set(xscale='log',yscale='log',xlabel='q [σ⁻¹]',ylabel='1/e crossing [τ]',
+               title=('Activation series','Association energy series')[j])
+        ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def bonds(axes,cfg):
+    rows=read(cfg,'central_survival.csv')
+    picked=({4,6,8,10},{4,6,8,12})
+    for j,(ax,group) in enumerate(zip(axes,cfg['SYSTEMS'])):
+        for i,sid in enumerate(group):
+            name=label(sid,j)
+            if int(name.split('=')[1]) not in picked[j]:
+                continue
+            for kind in ('continuous','partner'):
+                r=[r for r in rows if r['system_id']==sid and r['kind']==kind]
+                t,s=n(r,'life'),n(r,'mean')
+                ax.plot(t,s,color=cfg['COLORS'][i],ls='--' if kind=='continuous' else '-',
+                        label=name if kind=='partner' else None)
+        ax.axhline(1/math.e,color='.5',ls=':',lw=.7)
+        ax.set(xscale='log',xlabel='Episode age [τ]',ylabel='Survival',
+               title=('Activation series','Association energy series')[j])
+        ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def scales(axes,cfg,relative):
+    rows={r['system_id']:r for r in read(cfg,'comparison.csv')}
+    for j,(ax,group) in enumerate(zip(axes,cfg['SYSTEMS'])):
+        group_rows=[rows[sid] for sid in group]
+        x=n(group_rows,('Ea','Ee')[j])
+        series=[('continuous_1e','Continuous bond'),('partner_1e','Partner persistence')]
+        if relative:
+            series.extend([('Fs_lab_h1','Low-q COM'),('Fs_lab_h2','Mid-q COM'),('stress_time','Stress threshold')])
+        for i,(field,name) in enumerate(series):
+            y=n(group_rows,field)
+            if relative:
+                y/=float(next(r for r in group_rows if r['Ea']=='4' and r['Ee']=='8')[field])
+            ax.plot(x,y,marker='o',color=cfg['COLORS'][i],label=name)
+        ax.set(yscale='log',xlabel=('Ea','Ee')[j]+' [ε]',xticks=x,
+               ylabel='Ratio to Ee=8, Ea=4' if relative else '1/e lifetime [τ]')
+        ax.legend(loc=cfg['LEGEND'],fontsize=cfg['LEGEND_SIZE'],frameon=False)
+
+
+def render(script,cfg):
+    plt.rcParams.update({'font.family':cfg['FONT'],'font.size':cfg['FONT_SIZE'],'pdf.fonttype':42})
+    name=cfg['MODE']
+    is_relative=name=='lab_vs_relative'
+    fig,ax=plt.subplots(2,3,figsize=cfg['SIZE'],layout='constrained') if is_relative else plt.subplots(
+        1,2,figsize=cfg['SIZE'],layout='constrained')
+    if name.startswith('scattering_') or is_relative:
+        rows=read(cfg,'central_curves.csv')
+        if is_relative:
+            for i,h in enumerate((1,2)):
+                for j,sid in enumerate(cfg['SYSTEMS']):
+                    scatter_panel(ax[i,j],rows,cfg,[sid],h,relative=True)
+        else:
+            for panel,h in zip(ax,cfg['HARMONICS']):
+                scatter_panel(panel,rows,cfg,cfg['SYSTEMS'],h,int(name.endswith('Ee')))
+        note='Shading: nominal 95% intervals across three histories. Dotted: 1/e.'
+    elif name=='wavevector_relaxation':
+        wavevectors(ax,cfg)
+        note='Dots: crossing of mean curve. Bars: nominal history interval. Dotted: 1/(Dq²). Open triangle: unresolved.'
+    elif name=='bond_survival':
+        bonds(ax,cfg)
+        note='Solid: partner persistence. Dashed: continuous bond. Curves average the three history survival functions.'
+    else:
+        scales(ax,cfg,name=='dynamical_timescales')
+        note=('COM and stress values are crossings of measured mean curves.' if name=='dynamical_timescales'
+              else 'Each lifetime is the mean of three per-history 1/e survival times.')
+    for subplot in ax.flat:
+        axes_cfg(subplot,cfg)
+    fig.supxlabel(note,fontsize=8)
+    for ext in cfg['FORMATS']:
+        meta={'CreationDate':None,'ModDate':None} if ext=='pdf' else None
+        fig.savefig(script.with_suffix('.'+ext),dpi=cfg['DPI'],metadata=meta)
+    plt.close(fig)

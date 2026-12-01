@@ -1,0 +1,127 @@
+"""Compute all-origin reciprocal-shell star self scattering on the R4 grid."""
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+from pathlib import Path
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from scipy.fft import rfft, irfft, next_fast_len
+
+HERE=Path(__file__).resolve().parent
+R4=runpy.run_path(str(HERE.parent/'molecular_transport/MSD.txt'))
+R3,DATA=R4['R3'],R4['DATA']
+table,save,need=(R4[k] for k in ('table','save','need'))
+OUT=DATA/'analysis/dynamics/com_self_scattering_v1'
+SLOW={f'F04_N010_RP080_{s}' for s in ('EE08_EA08','EE08_EA10','EE12_EA04')}
+HARMONICS=(1,2,4)
+FRAMES=10000
+LAGS=np.array(sorted(set(np.geomspace(1,9000,175).round().astype(int))|{1,2,3,10,100,1000,9000}))
+LEVEL=1/math.e
+
+
+def shell(lengths,harmonic):
+    need(harmonic in HARMONICS and len(lengths)==3 and min(lengths)>0
+         and np.allclose(lengths,lengths[0],rtol=1e-12,atol=0),'axis-shell average needs cubic production box')
+    return 2*np.pi*harmonic/float(lengths[0])
+
+
+def fs(positions,q,lags,relative=False):
+    """Average cosine displacement phases across ± Cartesian shell directions."""
+    n,stars,axes=positions.shape
+    lag=np.asarray(lags)
+    need(axes==3 and np.all((lag>=0)&(lag<n)),'invalid scattering lag/axes')
+    origin=np.asarray(positions[0],dtype=np.float64)
+    center=positions.mean(axis=1) if relative else None
+    padding=next_fast_len(2*n-1,real=True)
+    total=np.zeros(len(lag))
+    for j in range(0,stars,80):
+        r=np.ascontiguousarray(positions[:,j:j+80,:].transpose(1,2,0))
+        r-=origin[j:j+80,:,None]
+        if relative:
+            r-=(center-center[0]).T
+        r*=q
+        phase=np.remainder(r+np.pi,2*np.pi).astype(np.float32)-np.float32(np.pi)
+        del r
+        for trig in (np.cos,np.sin):
+            transform=rfft(trig(phase),n=padding,axis=-1,workers=1)
+            power=(transform.real**2+transform.imag**2).sum(axis=(0,1),dtype=np.float64)
+            total+=irfft(power,n=padding,workers=1)[lag]
+    return total/((n-lag)*stars*3)
+
+
+def crossing(values,times):
+    for (a,y),(b,z) in zip(zip(times,values),zip(times[1:],values[1:])):
+        if y>=LEVEL>z:
+            return float(a+(b-a)*(y-LEVEL)/(y-z))
+    return ''
+
+
+def one(task):
+    row,auth,binary,scratch=task
+    sid,rep=row['system_id'],row['replica']
+    folder=DATA/row['canonical_directory']
+    need(folder.resolve()==Path(row['original_directory']),'canonical COM target changed')
+    pinned={}
+    path=folder/'run.com_trajectory'
+    receipt=folder/'validated.json'
+    R3['pin'](receipt,row['receipt_sha256'],pinned)
+    record=json.loads(receipt.read_bytes())
+    expected=json.loads(row['output_sha256'])[path.name]
+    need(record['identity']['history_sha256']==auth['history_sha256']==row['history_sha256']
+         and record['output_sha256'][str(path.resolve())]==expected==auth['com_sha256']
+         and auth['receipt_sha256']==row['receipt_sha256'],'R4 COM identity differs')
+    R3['pin'](path,expected,pinned)
+    meta=R4['metadata_for'](path)
+    ids=meta['molecule_ids']
+    need(meta['origin_id']==str(folder.resolve()/'run') and meta['dt']==.01 and
+         meta['origin_step']==int(row['start_step']) and meta['cadence_steps']==10000 and
+         len(ids)==int(auth['stars']) and FRAMES==int(auth['frames']),'COM metadata differs')
+    lengths=[hi-lo for lo,hi in zip(meta['box_bounds'][::2],meta['box_bounds'][1::2])]
+    name=sid+'_'+rep
+    raw=scratch/(name+'.bin')
+    idfile=scratch/(name+'.ids')
+    idfile.write_text(' '.join(map(str,ids)))
+    subprocess.run([str(binary),str(path),str(raw),str(idfile),str(meta['origin_step']),
+                    '10000',str(FRAMES)],check=True)
+    pos=np.memmap(raw,mode='r',dtype=np.float64,shape=(FRAMES,len(ids),3))
+    rows=[]
+    for frame in ('lab','relative') if sid in SLOW else ('lab',):
+        for h in HARMONICS:
+            q=shell(lengths,h)
+            values=fs(pos,q,LAGS,frame=='relative')
+            need(np.isfinite(values).all() and (abs(values)<=1.000001).all(),'invalid phase averages')
+            rows.extend(dict(system_id=sid,replica=rep,frame=frame,harmonic=h,q=q,
+                             time=int(l)*100,origins=FRAMES-int(l),stars=len(ids),Fs=v)
+                        for l,v in zip(LAGS,values))
+    del pos
+    raw.unlink()
+    need(all(R3['signature'](p)==v for p,v in pinned.items()),'original changed during scattering')
+    print(name,'PASS',flush=True)
+    return rows
+
+
+def main():
+    need(not OUT.exists() and not OUT.is_symlink() and OUT.parent.resolve()==OUT.parent,
+         'need a fresh canonical scattering directory')
+    auth={(r['system_id'],r['replica']):r for r in table(R4['OUT']/'inputs.csv')}
+    manifest=table(DATA/'manifests/trajectories.csv')
+    need(len(auth)==len(manifest)==69 and manifest==table(R3['DYNAMICS']/'input_manifest.csv'),
+         'R4/R3 input inventories differ')
+    with TemporaryDirectory(prefix='kg-r5-com-') as name, ThreadPoolExecutor(max_workers=8) as pool:
+        scratch=Path(name)
+        binary=scratch/'read_com'
+        subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++',
+                        str(HERE.parent/'molecular_transport/READ_COM.txt'),'-o',str(binary)],check=True)
+        results=list(pool.map(one,[(r,auth[r['system_id'],r['replica']],binary,scratch) for r in manifest]))
+    OUT.mkdir()
+    save(OUT/'history_curves.csv',[r for rows in results for r in rows])
+    save(OUT/'input_manifest.csv',manifest)
+    print('PASS 69 laboratory histories and nine relative-frame histories')
+
+
+if __name__=='__main__':
+    main()
