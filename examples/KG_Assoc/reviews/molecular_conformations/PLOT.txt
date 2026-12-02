@@ -1,0 +1,170 @@
+DPI = 150
+FORMATS = ('pdf','png')
+FONT_SIZE = 8
+CENTRAL = 'F04_N010_RP080_'
+
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(name):
+    with (Path(__file__).resolve().parents[1]/(name+'.csv')).open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def n(r,k):
+    return float(r[k]) if r[k] not in ('',None) else np.nan
+
+
+def line(ax,rows,x,y,label=None,positive=False):
+    if not rows:
+        return
+    rows = sorted(rows,key=lambda r:n(r,x))
+    t = np.array([n(r,x) for r in rows])
+    v = np.array([n(r,y+'_mean') for r in rows])
+    if positive:
+        mask = t>0
+        t,v = t[mask],v[mask]
+        v[v<=0] = np.nan
+    artist, = ax.plot(t,v,marker='.' if len(t)<20 else None,label=label)
+    if y+'_lo95' in rows[0]:
+        lo,hi = (np.array([n(r,y+'_'+b) for r in rows]) for b in ('lo95','hi95'))
+        if positive:
+            lo,hi = lo[mask],hi[mask]
+            lo[lo<=0] = np.nan
+            hi[hi<=0] = np.nan
+        ax.fill_between(t,lo,hi,color=artist.get_color(),alpha=.12)
+
+
+def text_empty(ax,label='No supported data in this run'):
+    ax.text(.5,.5,label,transform=ax.transAxes,ha='center',va='center')
+
+
+def label(system):
+    return system.removeprefix(CENTRAL)
+
+
+def central(rows,key):
+    return sorted({r['system'] for r in rows if r['system'].startswith(CENTRAL) and r[key]=='8'}
+                  if key=='Ee' else
+                  {r['system'] for r in rows if r['system'].startswith(CENTRAL) and r[key]=='4'})
+
+
+def legend(ax):
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7)
+
+
+def main():
+    plt.rcParams.update({'font.size':FONT_SIZE})
+    if KIND in ('rg_distributions','arm_extensions'):
+        data = read('distributions')
+        q = 'rg' if KIND=='rg_distributions' else 'arm'
+        groups = sorted({r['geometry'] for r in data})
+        fig,axes = plt.subplots((len(groups)+1)//2,2,squeeze=False,layout='constrained',
+                                figsize=(9,2.7*((len(groups)+1)//2)))
+        for g,ax in zip(groups,axes.flat):
+            rows = [r for r in data if r['geometry']==g and r['quantity']==q]
+            for s in sorted({r['system'] for r in rows}):
+                line(ax,[r for r in rows if r['system']==s],'lo','probability',label(s.removeprefix(g+'_')))
+            ax.set(title=g,xlabel=('Rg' if q=='rg' else 'Arm extension')+' (σ)',ylabel='Probability per bin')
+            legend(ax)
+        for ax in list(axes.flat)[len(groups):]:
+            ax.set_visible(False)
+    elif KIND=='size_series':
+        data = read('conformation_systems')
+        fig,axes = plt.subplots(2,3,figsize=(11,6),layout='constrained')
+        for col,(x,title,condition) in enumerate((
+            ('density','Density',lambda r:r['f']=='4' and r['n']=='10'),
+            ('f','Functionality',lambda r:r['n']=='10' and float(r['density'])==.8),
+            ('n','Arm length',lambda r:r['f']=='4' and float(r['density'])==.8))):
+            selected = [r for r in data if condition(r) and (r['category']=='nonassociating' or
+                        (r['Ee']=='8' and r['Ea']=='4'))]
+            for j,y in enumerate(('rg_rms','arm_rms')):
+                ax=axes[j,col]
+                for category in ('nonassociating','associating'):
+                    line(ax,[r for r in selected if r['category']==category],x,y,category)
+                ax.set(xlabel=title,ylabel=('RMS Rg (σ)' if j==0 else 'RMS arm (σ)'))
+                legend(ax)
+    elif KIND=='stationarity':
+        rows = read('temporal_blocks')
+        wanted = sorted({r['system'] for r in rows if '_N040_' in r['system'] or
+                         r['system'].startswith(CENTRAL) and r['system'].endswith(('EA10','EE12_EA04'))})
+        fig,axes = plt.subplots(len(wanted),1,squeeze=False,figsize=(8,2.35*len(wanted)),
+                                layout='constrained')
+        for sid,ax in zip(wanted,axes.flat):
+            for rep in sorted({r['replica'] for r in rows}):
+                r = [a for a in rows if a['system']==sid and a['replica']==rep]
+                ax.plot([n(a,'midpoint') for a in r],[n(a,'rg2') for a in r],'o-',label=rep)
+            ax.set(title=sid,xlabel='Production time (τ)',ylabel='Block mean Rg² (σ²)')
+            legend(ax)
+    elif KIND in ('arm_vector','internal_relaxation'):
+        rows = read('arm_correlations')
+        modes = ('arm_vector','star_mean_vector') if KIND=='arm_vector' else ('extension','internal_bend')
+        fig,axes = plt.subplots(2,2,figsize=(10,6),layout='constrained')
+        for i,mode in enumerate(modes):
+            for j,category in enumerate(('nonassociating','associating')):
+                ax = axes[i,j]
+                chosen = [r for r in rows if r['mode']==mode and r['category']==category and
+                          n(r,'lag')>0 and (category=='nonassociating' or r['system'].startswith(CENTRAL))]
+                for s in sorted({r['system'] for r in chosen}):
+                    line(ax,[r for r in chosen if r['system']==s],'lag','C',label(s))
+                ax.axhline(0,color='.7',lw=.6)
+                ax.axhline(1/np.e,color='.45',lw=.6,ls=':')
+                ax.set(xscale='log',xlabel='Lag (τ)',ylabel='Signed C',title=f'{mode} · {category}')
+                legend(ax)
+    elif KIND.startswith('free_survival_'):
+        rows = read('free_survival')
+        systems = central(rows,'Ee' if KIND.endswith('Ea') else 'Ea')
+        fig,ax = plt.subplots(figsize=(7,4.2),layout='constrained')
+        for s in systems:
+            line(ax,[r for r in rows if r['system']==s],'age','S',label(s),positive=True)
+        if not systems:
+            text_empty(ax)
+        else:
+            ax.set(xscale='log',yscale='log')
+        ax.set(xlabel='Free residence age (τ)',ylabel='Survival')
+        legend(ax)
+    elif KIND=='partner_type':
+        rows = [r for r in read('free_systems') if r['system'].startswith(CENTRAL)]
+        fig,ax = plt.subplots(figsize=(8,4.6),layout='constrained')
+        types = ('same_sticker','same_partner_star','different_star','intrastar_different_sticker')
+        positions = np.arange(len(rows))
+        for i,kind in enumerate(types):
+            values = [n(r,kind+'_fraction_mean') for r in rows]
+            sd = [n(r,kind+'_fraction_sd') for r in rows]
+            ax.bar(positions+.19*(i-1.5),values,width=.18,
+                   yerr=sd if np.isfinite(sd).any() else None,label=kind.replace('_',' '))
+        ax.set_xticks(positions,labels=[label(r['system']) for r in rows],rotation=25)
+        ax.set_ylabel('Fraction of completed spells')
+        legend(ax)
+    else:
+        source = read('free_arm_comparison')
+        rows = [r for r in source if r['arm_metric']=='time_1e' and r['mode']=='arm_vector']
+        fig,axes = plt.subplots(2,1,figsize=(9,6.8),layout='constrained')
+        systems = sorted({r['system'] for r in rows})
+        for i,system in enumerate(systems):
+            chosen = [r for r in rows if r['system']==system]
+            for j,(field,bound) in enumerate((('free_over_arm','free_over_arm_bound'),
+                                             ('S_beyond_arm','S_beyond_arm_bound'))):
+                for r in chosen:
+                    value = n(r,field)
+                    if np.isfinite(value):
+                        axes[j].plot(i,value,'o',color='C0')
+                    elif np.isfinite(n(r,bound)):
+                        axes[j].plot(i,n(r,bound),'^' if r['bound_kind']=='lower' else 'v',color='C1')
+        for ax,y in zip(axes,('Free 1/e / arm 1/e','P(free residence > arm 1/e)')):
+            ax.set_xticks(range(len(systems)),labels=[label(s) for s in systems],rotation=60)
+            ax.set_ylabel(y)
+            ax.set_title('Circles = resolved · triangles = one-sided bounds')
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R8a'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()

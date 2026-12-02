@@ -1,0 +1,109 @@
+// R3 native grammar and R5 ordered valence-one sticker state semantics.
+#define main r3_scanner_main
+#include "SCAN.txt"
+#undef main
+
+struct Sticker {
+  int molecule=0,partner=0,previous=0,born=-1;
+};
+
+int main(int argc,char** argv) try {
+  check(argc==4,"usage: free scanner-map events final-pairs");
+  std::ifstream input(argv[1]);
+  int start,end,atoms,stickers,initial;
+  check(bool(input>>start>>end>>atoms>>stickers>>initial) && end>start &&
+        (end-start)%100==0,"invalid initial map");
+  const int duration=(end-start)/100;
+  std::vector<Sticker> state(atoms+1);
+  for (int i=0;i<stickers;++i) {
+    int a,m;
+    check(bool(input>>a>>m) && a>0 && a<=atoms && m>0 && !state[a].molecule,"bad sticker map");
+    state[a].molecule=m;
+  }
+  for (int i=0;i<initial;++i) {
+    int a,b;
+    check(bool(input>>a>>b) && a>0 && a<b && b<=atoms && state[a].molecule &&
+          state[b].molecule && !state[a].partner && !state[b].partner,"invalid initial bond");
+    state[a].partner=b;
+    state[b].partner=a;
+  }
+  auto valid=[&](Pair p) {
+    check(p.a>0 && p.a<p.b && p.b<=atoms && p.mol_a>0 && p.mol_b>0 &&
+          state[p.a].molecule==p.mol_a && state[p.b].molecule==p.mol_b,"invalid sticker pair");
+  };
+  // Same sticker, different sticker on original partner star, new star,
+  // intrastar with a different sticker, and right-censored.
+  std::vector<std::array<long long,5>> histogram(duration+1);
+  long long creates=0,breaks=0,initially_free_end=0,first_binds=0,completed_intra=0;
+  auto attach=[&](int a,int b,int tick) {
+    auto& s=state[a];
+    check(!s.partner,"formation violates valence one");
+    if (s.born<0) {
+      ++first_binds;
+    } else {
+      const auto new_molecule=state[b].molecule;
+      const int kind=b==s.previous ? 0 : new_molecule==s.molecule ? 3 :
+                     new_molecule==state[s.previous].molecule ? 1 : 2;
+      ++histogram[tick-s.born][kind];
+      completed_intra+=new_molecule==s.molecule;
+    }
+    s.partner=b;
+    s.born=-1;
+  };
+  File events(argv[2]);
+  int previous=start;
+  for (auto e=next_event(events);e.type;e=next_event(events)) {
+    check(e.step>start && e.step>=previous && e.step<=end && (e.step-start)%100==0,
+          "invalid ordered event time");
+    previous=e.step;
+    const int tick=(e.step-start)/100;
+    const auto p=e.pair;
+    valid(p);
+    if (e.type=='C') {
+      attach(p.a,p.b,tick);
+      attach(p.b,p.a,tick);
+      ++creates;
+    } else {
+      check(state[p.a].partner==p.b && state[p.b].partner==p.a,"break of absent bond");
+      for (auto [a,b] : {std::pair{p.a,p.b},std::pair{p.b,p.a}}) {
+        state[a].partner=0;
+        state[a].previous=b;
+        state[a].born=tick;
+      }
+      ++breaks;
+    }
+  }
+  File final(argv[3]);
+  std::vector<bool> visited(atoms+1);
+  int final_count=0;
+  while (char* cursor=final.next()) {
+    const auto p=read_pair(cursor);
+    valid(p);
+    check(!visited[p.a] && !visited[p.b] && state[p.a].partner==p.b &&
+          state[p.b].partner==p.a,"final bond differs");
+    visited[p.a]=visited[p.b]=true;
+    ++final_count;
+  }
+  for (const auto& s : state) if (s.molecule && !s.partner) {
+    if (s.born<0) ++initially_free_end;
+    else ++histogram[duration-s.born][4];
+  }
+  check(final_count==initial+creates-breaks &&
+        first_binds+initially_free_end==stickers-2*initial,"free episode accounting differs");
+  std::cout << "S," << creates << ',' << breaks << ',' << initial << ',' << final_count
+            << ',' << first_binds << ',' << initially_free_end << ',' << completed_intra << '\n';
+  long long count=0;
+  for (int age=0;age<=duration;++age) {
+    const auto& row=histogram[age];
+    const auto n=std::accumulate(row.begin(),row.end(),0LL);
+    if (!n) continue;
+    count+=n;
+    std::cout << "H," << age;
+    for (auto v : row) std::cout << ',' << v;
+    std::cout << '\n';
+  }
+  check(count==2*breaks,"incident sticker endpoints do not conserve");
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

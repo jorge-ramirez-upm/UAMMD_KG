@@ -1,0 +1,163 @@
+"""Stable atom IDs, backbone unwrapping and all-origin arm correlations."""
+import math
+from pathlib import Path
+import struct
+import sys
+
+import numpy as np
+from scipy.fft import rfft, irfft, next_fast_len
+from analyze_campaign_structure import FRAME_MAGIC, read_header
+from com_transport import metadata_for
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def architecture(atoms,bonds,f,n):
+    polymer = {a:m for a,m,k in atoms if k in (1,2)}
+    groups = {}
+    links = {a:set() for a in polymer}
+    for a,m in polymer.items():
+        groups.setdefault(m,[]).append(a)
+    for a,b in bonds:
+        require(a in polymer and b in polymer and polymer[a]==polymer[b] and a!=b and
+                b not in links[a],'invalid permanent polymer bond')
+        links[a].add(b)
+        links[b].add(a)
+    centers,arms = [],[]
+    for m in sorted(groups):
+        members = groups[m]
+        branch = [a for a in members if len(links[a])==f]
+        require(len(members)==f*n+1 and len(branch)==1 and f>=3,'unique branch point required')
+        root = branch[0]
+        centers.append(root)
+        paths,seen = [],{root}
+        for first in sorted(links[root]):
+            arm = [root]
+            current = first
+            while current is not None:
+                require(current not in seen,'cycle or shared arm in permanent graph')
+                seen.add(current)
+                children = links[current]-{arm[-1]}
+                require(len(children)<=1,'unexpected branch within arm')
+                arm.append(current)
+                current = next(iter(children),None)
+            require(len(arm)==n+1,'arm contour length differs')
+            paths.append(arm)
+        require(len(seen)==len(members),'unvisited polymer beads')
+        arms.append(paths)
+    require(groups,'no polymer stars')
+    return np.asarray(sorted(groups)),np.asarray(centers)-1,np.asarray(arms)-1
+
+
+def image(dx,box):
+    return dx-box*np.rint(dx/box)
+
+
+def dimensions(coordinates,branch,arms,box):
+    raw = coordinates[arms].astype(np.float64)
+    dx = image(np.diff(raw,axis=2),box)
+    require(np.max(np.sum(dx*dx,axis=-1))<1.5001**2,'permanent bond outside FENE bound')
+    relative = np.cumsum(dx,axis=2)
+    nstars,narms,n,_ = relative.shape
+    points = relative.reshape(nstars,narms*n,3)
+    com = points.sum(axis=1)/(narms*n+1)
+    centered = points-com[:,None,:]
+    gyration = (np.einsum('sai,saj->sij',centered,centered)+
+                com[:,:,None]*com[:,None,:])/(narms*n+1)
+    rg2 = np.trace(gyration,axis1=-2,axis2=-1)
+    require(np.all(rg2>0),'degenerate gyration tensor')
+    asphericity = 1.5*np.square(gyration).sum(axis=(1,2))/rg2**2-.5
+    vectors = relative[:,:,-1,:]
+    half = relative[:,:,n//2-1,:]
+    rest = vectors-half
+    denominator = np.linalg.norm(half,axis=-1)*np.linalg.norm(rest,axis=-1)
+    require(np.all(denominator>0),'degenerate arm chord')
+    bend = np.clip(np.sum(half*rest,axis=-1)/denominator,-1,1)
+    return rg2,np.sum(vectors*vectors,axis=-1),asphericity,vectors,bend,coordinates[branch]+com
+
+
+def scan(path,com_path,start,end,f,n,inspect,compile_com,work,limit=None):
+    """Stream native snapshots and compare each reconstructed COM modulo its box."""
+    meta = metadata_for(com_path)
+    bounds = meta['box_bounds']
+    require(meta['origin_step']==start and meta['dt']==.01 and meta['cadence_steps']==10000,
+            'COM origin/grid differs')
+    natoms = inspect(path,dict(start_step=start,end_step=end),100000,bounds)
+    with path.open('rb') as stream:
+        count,atoms,bonds,lengths = read_header(stream)
+        require(count==natoms and np.allclose(lengths,np.subtract(bounds[1::2],bounds[::2]),
+                                            atol=1e-12,rtol=0),'bead box differs')
+        molecule,branch,arms = architecture(atoms,bonds,f,n)
+        require(list(molecule)==meta['molecule_ids'],'bead molecules differ from COM metadata')
+        number = (end-start)//100000
+        retained = min(number,limit) if limit else number
+        com = compile_com(com_path,meta,work,retained,limit is not None)
+        box = np.array(lengths)
+        feature = np.empty((retained,len(branch),f,4),dtype=np.float32)
+        rg2 = np.empty(feature.shape[:2])
+        shape = np.empty_like(rg2)
+        time = np.empty(retained)
+        com_error = 0.
+        for j in range(retained):
+            marker,step,t = struct.unpack('<Iqd',stream.read(20))
+            require(marker==FRAME_MAGIC and step==start+(j+1)*100000 and
+                    abs(t-step*.01)<1e-8,'bead snapshot time differs')
+            payload = stream.read(12*natoms)
+            require(len(payload)==12*natoms,'truncated bead snapshot')
+            xyz = np.frombuffer(payload,dtype='<f4').reshape(natoms,3)
+            require(np.isfinite(xyz).all(),'nonfinite bead position')
+            rg2[j],_,shape[j],feature[j,:,:,:3],feature[j,:,:,3],center = dimensions(xyz,branch,arms,box)
+            err = float(np.max(np.abs(image(center-com[j],box))))
+            com_error = max(com_error,err)
+            require(err<=3e-4,f'bead/COM disagreement at {step}: {err:g}')
+            time[j]=t-start*.01
+        if limit is None:
+            require(not stream.read(1),'extra bead frames')
+    return time,feature,rg2,shape,molecule,arms,box,natoms,com_error
+
+
+def autocorrelation(values,center=False):
+    """Pooled all-origin linear autocorrelation with time-last feature blocks."""
+    x = np.asarray(values)
+    samples = len(x)
+    flat = x.reshape(samples,-1)
+    nfft = next_fast_len(2*samples-1,real=True)
+    total = np.zeros(samples)
+    for start in range(0,flat.shape[1],256):
+        block = np.array(flat[:,start:start+256].T,dtype=np.float64,order='C')
+        if center:
+            block -= block.mean(axis=-1,keepdims=True)
+        fft = rfft(block,n=nfft,axis=-1,workers=1)
+        power = (fft.real**2+fft.imag**2).sum(axis=0)
+        total += irfft(power,n=nfft,workers=1)[:samples]
+    if total[0]<=1e-22:
+        return np.full(samples,np.nan)
+    return (total/np.arange(samples,0,-1))/(total[0]/samples)
+
+
+def crossing(t,c):
+    if len(c)<2 or not np.isfinite(c[1]):
+        return None,'undefined'
+    threshold = 1/math.e
+    if c[1]<=threshold:
+        return None,'unresolved_fast'
+    for i in range(2,len(c)):
+        if c[i]<=threshold<c[i-1]:
+            return float(t[i-1]+(t[i]-t[i-1])*(c[i-1]-threshold)/(c[i-1]-c[i])),'resolved'
+    return None,'unresolved_slow'
+
+
+def integration(t,c):
+    # A finite, first-zero integral only when the crossing is resolved and
+    # several supported lags follow the zero. No tail extrapolation.
+    if crossing(t,c)[1]!='resolved':
+        return None,None
+    for i in range(2,min(len(c)-3,len(c)//2+1)):
+        if c[i]<=0<c[i-1] and np.count_nonzero(c[i:i+4]<=0)>=3:
+            end = t[i-1]+(t[i]-t[i-1])*c[i-1]/(c[i-1]-c[i])
+            area = np.trapz(c[:i],t[:i])+.5*c[i-1]*(end-t[i-1])
+            return float(area),float(end)
+    return None,None

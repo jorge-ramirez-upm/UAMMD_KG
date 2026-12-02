@@ -1,0 +1,327 @@
+"""R8a history-level comparisons, sampling requirements and portable figures."""
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from pathlib import Path
+import math
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile, ZIP_DEFLATED
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R8A.txt'))
+S = runpy.run_path(str(HERE.parent/'network_topology/RESULTS.txt'))
+need,table,save,digest,read_json = (R[k] for k in ('need','table','save','digest','read_json'))
+AGES = (0,1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,20000,50000,100000,250000,500000,1000000)
+CENTRAL = 'F04_N010_RP080_'
+
+
+def records(valid,name):
+    for attempt,record in valid:
+        j = record['history']
+        for row in table(attempt/(name+'.csv')):
+            yield dict(system=j['system_id'],replica=j['replica'],geometry=j['geometry'],
+                       category=j['category'],density=j['density'],f=j['f'],n=j['n'],Ee=j['Ee'],Ea=j['Ea'],
+                       **row)
+
+
+def summarize(rows,keys,fields):
+    # Resolve None uniformly with the existing three-history uncertainty helper.
+    cleaned = [{k:('' if v is None else v) for k,v in r.items()} for r in rows]
+    return S['summarize'](cleaned,keys,fields)
+
+
+def defined_fields(rows):
+    excluded = ('system','replica','geometry','category','density','f','n','Ee','Ea')
+    return tuple(k for k in rows[0] if k not in excluded)
+
+
+def by_system(rows,fields=None,extra=()):
+    keys = ('system','geometry','category','density','f','n','Ee','Ea',*extra)
+    return summarize(rows,keys,fields or defined_fields(rows))
+
+
+def survival_at(rows,t):
+    ages = [int(r['age']) for r in rows]
+    i = bisect_right(ages,t)-1
+    if i<0:
+        return None
+    s = float(rows[i]['S'])
+    if t>ages[-1] and s>1e-14:
+        return None
+    return s
+
+
+def conformation(valid):
+    histories = list(records(valid,'summary'))
+    distributions = list(records(valid,'distributions'))
+    blocks = []
+    for attempt,receipt in valid:
+        j = receipt['history']
+        rows = table(attempt/'frames.csv')
+        for k in range(10):
+            sampled = rows[k*len(rows)//10:(k+1)*len(rows)//10]
+            blocks.append(dict(system=j['system_id'],replica=j['replica'],block=k+1,
+                               midpoint=sum(float(r['time']) for r in sampled)/len(sampled),
+                               rg2=S['mean'](r['rg2'] for r in sampled),
+                               arm2=S['mean'](r['arm2'] for r in sampled),
+                               asphericity=S['mean'](r['asphericity'] for r in sampled)))
+    systems = by_system(histories)
+    controls = {r['geometry']:r for r in systems if r['category']=='nonassociating'}
+    matched = []
+    for r in systems:
+        if r['category']!='associating' or r['geometry'] not in controls:
+            continue
+        control = controls[r['geometry']]
+        fields = ('rg','rg2','rg_rms','arm','arm2','arm_rms','rg_sd','arm_sd','asphericity')
+        matched.append(dict(system=r['system'],control=control['system'],geometry=r['geometry'],
+                            density=r['density'],f=r['f'],n=r['n'],Ea=r['Ea'],Ee=r['Ee'],
+                            **{k+'_'+side:row[k+'_mean'] for k in fields for side,row in
+                               (('assoc',r),('control',control))},
+                            **{k+'_difference':r[k+'_mean']-control[k+'_mean'] for k in fields},
+                            **{k+'_'+side+'_history_sd':row[k+'_sd'] for k in fields for side,row in
+                               (('assoc',r),('control',control))}))
+    # Missing histogram bins carry zero within each history.
+    support,observed = defaultdict(set),set()
+    examples = {}
+    for r in distributions:
+        support[r['system'],r['quantity']].add((r['bin'],r['lo'],r['hi']))
+        observed.add((r['system'],r['replica'],r['quantity'],r['bin']))
+        examples[r['system'],r['replica']]={k:r[k] for k in
+            ('system','replica','geometry','category','density','f','n','Ee','Ea')}
+    rows = list(distributions)
+    for (s,r),example in examples.items():
+        for q in ('rg','arm','asphericity'):
+            for b,lo,hi in support[s,q]:
+                if (s,r,q,b) not in observed:
+                    rows.append(dict(example,quantity=q,bin=b,lo=lo,hi=hi,count=0,probability=0))
+    overview = ('beads_per_star','star_density','polymer_density','terminal_site_density',
+                'active_sticker_density','rg_rms','geometry_nstar_overlap','geometry_rhop_overlap',
+                'geometry_overlap_ratio')
+    overlap = [{**{k:r[k] for k in ('system','geometry','category','density','f','n','Ee','Ea')},
+                **{k:r[k+'_mean'] for k in overview},'dilute_rg0':'','dilute_nstar_overlap':'',
+                'dilute_rhop_overlap':''} for r in systems]
+    return dict(conformation_histories=histories,conformation_systems=systems,overlap=overlap,
+                history_distributions=distributions,
+                distributions=by_system(rows,('probability',),('quantity','bin','lo','hi')),
+                temporal_blocks=blocks,matched_dimensions=matched)
+
+
+def arm(valid):
+    curves = list(records(valid,'correlations'))
+    times = list(records(valid,'times'))
+    return dict(arm_histories=times,history_arm_correlations=curves,
+                arm_correlations=by_system(curves,('C','origins'),('mode','lag')),
+                arm_times=by_system(times,('first_c','time_1e','early_time_1e','late_time_1e',
+                                          'positive_integral'),('mode',)))
+
+
+def residence(valid,arm_times):
+    summaries = list(records(valid,'summary'))
+    reference = defaultdict(list)
+    for r in arm_times:
+        if r['category']=='nonassociating':
+            reference[r['geometry'],r['mode']].append(r)
+    survival,comparisons,conditioned = [],[],[]
+    for attempt,receipt in valid:
+        j = receipt['history']
+        key = dict(system=j['system_id'],replica=j['replica'],geometry=j['geometry'],
+                   category=j['category'],density=j['density'],f=j['f'],n=j['n'],Ee=j['Ee'],Ea=j['Ea'])
+        rows = table(attempt/'survival.csv')
+        h = table(attempt/'histogram.csv')
+        for t in AGES:
+            survival.append(dict(key,age=t,S=survival_at(rows,t)))
+        for typ in R['NEXT']:
+            total = sum(int(r[typ]) for r in h)
+            for lo,hi in zip(AGES,(*AGES[1:],math.inf)):
+                n = sum(int(r[typ]) for r in h if lo<=int(r['age'])<hi)
+                conditioned.append(dict(key,kind=typ,age=lo,count=n,
+                                        probability=n/total if total else None))
+        raw_free = table(attempt/'summary.csv')[0]
+        for mode,metric in (('arm_vector','time_1e'),('internal_bend','time_1e'),
+                            ('extension','time_1e'),('arm_vector','positive_integral')):
+            control = reference[j['geometry'],mode]
+            entries = [r[metric] for r in control if r[metric]]
+            expected = 1 if j['smoke'] else 3
+            tau = S['mean'](entries) if len(entries)==expected else None
+            fast = metric=='time_1e' and len(control)==expected and all(
+                r['status']=='unresolved_fast' for r in control)
+            slow = metric=='time_1e' and len(control)==expected and all(
+                r['status']=='unresolved_slow' for r in control)
+            status = 'resolved' if tau else 'unresolved_fast' if fast else 'unresolved_slow' if slow else 'unavailable'
+            tau_free = float(raw_free['free_1e']) if raw_free['free_1e'] else None
+            cutoff = float(control[0]['first_lag']) if fast else float(control[0]['final_lag']) if slow else None
+            comparisons.append(dict(key,mode=mode,arm_metric=metric,arm_reference_status=status,
+                                    reference_system=control[0]['system'] if control else '',
+                                    arm_reference_tau=tau,reference_histories_resolved=len(entries),
+                                    free_1e=tau_free,free_over_arm=tau_free/tau if tau and tau_free is not None else None,
+                                    S_beyond_arm=survival_at(rows,tau) if tau else None,
+                                    arm_bound_tau=cutoff,
+                                    free_over_arm_bound=tau_free/cutoff if cutoff and tau_free is not None else None,
+                                    S_beyond_arm_bound=survival_at(rows,cutoff) if cutoff else None,
+                                    bound_kind='lower' if fast else 'upper' if slow else '',
+                                    S_1000=survival_at(rows,1000),S_2000=survival_at(rows,2000)))
+    return dict(free_histories=summaries,free_systems=by_system(summaries),
+                history_free_survival=survival,free_survival=by_system(survival,('S',),('age',)),
+                history_partner_duration=conditioned,
+                partner_duration=by_system(conditioned,('probability',),('kind','age')),
+                free_arm_comparison=comparisons)
+
+
+def requirements(rows):
+    controls = [r for r in rows if r['category']=='nonassociating']
+    output = []
+    for f,n in sorted({(r['f'],r['n']) for r in controls}):
+        output.append(dict(target=f'f={f}, N={n}',mode='dilute_size',kind='isolated nonassociating star',
+                           resolved=0,fast=0,slow=0,observed_cadence='',
+                           requirement='Measure dilute Rg,0 for this architecture and check box size and stationarity.'))
+    grouped = defaultdict(list)
+    for r in controls:
+        if r['mode'] in ('arm_vector','internal_bend','extension'):
+            grouped[r['system'],r['mode']].append(r)
+    for (system,mode),group in sorted(grouped.items()):
+        status = Counter(r['status'] for r in group)
+        guidance = ('Use a finer bead cadence than the current one and bracket the initial decay with a pilot.'
+                    if status['unresolved_fast'] else
+                    'Assess a longer sampled window and tail support.' if status['unresolved_slow'] else
+                    'A 1/e crossing is resolved at the stored cadence.' if status['resolved']==len(group) else
+                    'Inspect undefined or inconsistent mode support before designing a new run.')
+        output.append(dict(target=system,mode=mode,kind='concentration-matched control',
+                           resolved=status['resolved'],fast=status['unresolved_fast'],
+                           slow=status['unresolved_slow'],observed_cadence=group[0]['first_lag'],requirement=guidance))
+    output.append(dict(target='Associating event-conditioned arm conformation',mode='memory',
+                       kind='targeted output design',resolved=0,fast=0,slow=0,observed_cadence='1000',
+                       requirement='Use free-survival and event-conditioned sampling to plan synchronized conformations '
+                       'around dissociation and reassociation. An internal invariant separates overall rotation from bending.'))
+    return output
+
+
+def contextual(data):
+    dynamics = R['DATA']/'analysis/dynamics'
+    sources = {
+        'network':R['DATA']/'analysis/topology/network_topology_v1/summaries/comparison.csv',
+        'intrastar':R['DATA']/'analysis/topology/association_network_v1/systems.csv',
+    }
+    # Network comparison already joins the established R2–R6e estimates.
+    network = {r['system']:r for r in table(sources['network'])}
+    intrastar = {r['system_id']:r for r in table(sources['intrastar'])}
+    free = {r['system']:r for r in data['free_systems']}
+    rows = []
+    for r in data['matched_dimensions']:
+        sid = r['system']
+        k = network[sid]
+        rows.append(dict(system=sid,control=r['control'],rg_difference=r['rg_difference'],
+                         arm_difference=r['arm_difference'],asphericity_difference=r['asphericity_difference'],
+                         free_1e=free[sid]['free_1e_mean'],intrastar_bond_fraction=intrastar[sid]['intra_fraction'],
+                         **{name:k[name] for name in ('continuous_tau','partner_tau','edge_1e','core_fraction',
+                                                     'walk_rate','viscosity','viscosity_reliability','D')}))
+    return rows,{str(p.relative_to(R['DATA'])):digest(p) for p in sources.values()}
+
+
+def report(path,data,smoke):
+    fmt = lambda x: '—' if x in (None,'') else f'{float(x):.4g}'
+    conf = data['conformation_systems']
+    lines = ['# R8a molecular conformation and sticker-free residence','',
+             f"Analyzed {len(conf)} systems using {len(data['conformation_histories'])} bead histories "
+             f"and {len(data['free_histories'])} chemistry histories.",'',
+             '## Molecular size and finite-concentration overlap','',
+             'The overlap convention is (n^*=3/(4\pi R_g^3)), where (R_g) here is '
+             'the finite-concentration RMS gyration radius. The table averages the '
+             'history-level geometric indicators. Dilute-reference sizes and overlap '
+             'concentrations remain open pending isolated-star measurements.',
+             '', '| System | RMS Rg (σ) | RMS arm (σ) | Geometric overlap | Rg² late minus early (σ²) |',
+             '|---|---:|---:|---:|---:|']
+    for r in conf:
+        vals = [fmt(r[k+'_mean']) for k in ('rg_rms','arm_rms','geometry_overlap_ratio','rg2_late_minus_early')]
+        lines.append('| '+' | '.join((r['system'],*vals))+' |')
+    lines += ['', '## Arm and free-residence times','',
+              'Branch-to-end and star-averaged vector correlations include overall rotation. '
+              'The scalar arm-length and half-arm chord-angle fluctuations are invariant to '
+              'translation and rotation. Positive-lag samples begin at 1,000 τ. '
+              'The first measured crossing is interpolated only between two positive-lag samples.',
+              '', '| System | Vector crossings resolved | Vector 1/e (τ) | Internal bend crossings resolved | Free 1/e (τ) | Same-sticker return |',
+              '|---|---:|---:|---:|---:|---:|']
+    m = {(r['system'],r['mode']):r for r in data['arm_times']}
+    free = {r['system']:r for r in data['free_systems']}
+    for r in conf:
+        sid = r['system']
+        a,b = (m[sid,k] for k in ('arm_vector','internal_bend'))
+        f = free.get(sid,{})
+        values = (a['time_1e_n'],fmt(a['time_1e_mean']),b['time_1e_n'],
+                  fmt(f.get('free_1e_mean')),fmt(f.get('same_sticker_fraction_mean')))
+        lines.append('| '+' | '.join((sid,*map(str,values)))+' |')
+    status = Counter(r['status'] for r in data['arm_histories'] if r['mode']=='arm_vector' and
+                     r['category']=='nonassociating')
+    lines += ['', f"Control vector crossings by history: {dict(sorted(status.items()))}.",
+              'Use the matched-dimensions table and temporal blocks to compare association, '
+              'density and architecture. The contextual table relates dimensions to intrastar bonds, '
+              'core fraction, partner persistence, viscosity and diffusion. Independent histories determine uncertainty. '
+              'N=40 and the slowest networks retain their equilibration qualifications.',
+              'The free-residence estimator starts at observed breaks and treats incident '
+              'spells open at the endpoint as right censored. Initial free spells stay outside '
+              'the survival denominator. Partner-type distributions condition on a completed '
+              'spell. The free/arm table uses concentration-matched control times where all '
+              'three control histories resolve a measure. Fast/slow bounds inherit the observed '
+              'lag limits. These comparisons do not measure arm relaxation conditional on being '
+              'free. Reassociation conformations cannot be resolved at the chemistry cadence '
+              'from 1,000 τ bead snapshots.',
+              '', '## R8b requirements',
+              '', 'See `r8b_requirements.csv` for the distinct dilute architectures, matched '
+              'controls with unresolved fast decay, and windows with unresolved tails. '
+              'The current results bound the cadence for unresolved fast cases. A pilot that '
+              'resolves multiple points in the decay is needed to choose a numerical cadence.']
+    if smoke:
+        lines += ['', 'Smoke bead analyses use the first 64 snapshots and one history per type. '
+                  'The associating chemistry smoke covers its complete event history. '
+                  'Physical conclusions await the manual full calculation.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root):
+    target = root/'summaries'
+    valid,identities = {},{}
+    for stage in R['PRODUCTS']:
+        done,missing = R['DRIVER']['collect'](root,stage,True)
+        need(done and not missing,f'finish {stage} before summarizing')
+        valid[stage]=done
+        identities[stage]={r['history']['history_sha256']:r['outputs'] for _,r in done}
+    a,b,c = (set(identities[s]) for s in R['PRODUCTS'])
+    need(a==b and c<a and len(a)==(2 if root==R['SMOKE'] else 69) and
+         len(c)==(1 if root==R['SMOKE'] else 45),'unexpected stage scope')
+    if target.exists():
+        seal = read_json(target/'complete.json')
+        need(target.resolve()==target and seal['histories']==identities and
+             all(digest(target/n)==v for n,v in seal['files'].items()),'summary seal differs')
+        return
+    with tempfile.TemporaryDirectory(prefix='.r8a-summary-',dir=root) as name:
+        pending = Path(name)/'summaries'
+        pending.mkdir()
+        data = dict(conformation(valid['conformations']),**arm(valid['arm_dynamics']))
+        data.update(residence(valid['free_residence'],data['arm_histories']))
+        data['r8b_requirements']=requirements(data['arm_histories'])
+        data['contextual_comparison'],references=contextual(data)
+        for key,rows in data.items():
+            save(pending/(key+'.csv'),rows)
+        report(pending/'report.md',data,root==R['SMOKE'])
+        figures = pending/'figures'
+        figures.mkdir()
+        template = (HERE/'PLOT.txt').read_text()
+        plans = ('rg_distributions','arm_extensions','size_series','stationarity','arm_vector',
+                 'internal_relaxation','free_survival_Ea','free_survival_Ee','partner_type','free_vs_arm')
+        for figure in plans:
+            script = figures/(figure+'.py')
+            script.write_text('"""Regenerate this R8a figure from the parent summary CSVs."""\n'
+                              f'KIND={figure!r}\n'+template)
+            subprocess.run([sys.executable,str(script)],cwd=figures,check=True)
+        with ZipFile(pending/'r8a_review_figures.zip','x',ZIP_DEFLATED) as archive:
+            inputs = ('distributions.csv','conformation_systems.csv','temporal_blocks.csv',
+                      'arm_correlations.csv','free_survival.csv','free_systems.csv','free_arm_comparison.csv',
+                      'r8b_requirements.csv','overlap.csv','contextual_comparison.csv')
+            for path in [pending/'report.md',*(pending/n for n in inputs),*sorted(figures.iterdir())]:
+                archive.write(path,path.relative_to(pending))
+        files = {str(p.relative_to(pending)):digest(p) for p in pending.rglob('*') if p.is_file()}
+        R['atomic_json'](pending/'complete.json',dict(histories=identities,files=files,references=references))
+        os.rename(pending,target)
+    print(f'PASS summaries at {target}',flush=True)

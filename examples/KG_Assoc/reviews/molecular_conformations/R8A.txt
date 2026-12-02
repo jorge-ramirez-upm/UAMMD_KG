@@ -1,0 +1,319 @@
+"""R8a conformations, arm dynamics and sticker-free residence on saved trajectories."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+from types import FunctionType
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REVIEWS = HERE.parent
+R7 = runpy.run_path(str(REVIEWS/'network_topology/R7.txt'))
+R6, R3, DATA = (R7[k] for k in ('R6','R3','DATA'))
+R4 = runpy.run_path(str(REVIEWS/'molecular_transport/MSD.txt'))
+G = runpy.run_path(str(HERE/'GEOMETRY.txt'))
+need,table,save,digest,read_json,atomic_json = (R7[k] for k in
+    ('need','table','save','digest','read_json','atomic_json'))
+OUT = DATA/'analysis/dynamics/molecular_conformations_v1'
+SMOKE = OUT.with_name(OUT.name+'_smoke')
+CONTROL = 'F04_N010_RP080_NONASSOC'
+ASSOC = 'F04_N010_RP080_EE08_EA10'
+PRODUCTS = {'conformations':('summary.csv','frames.csv','stars.csv','arms.csv',
+                            'distributions.csv','features.npy'),
+            'arm_dynamics':('correlations.csv','times.csv'),
+            'free_residence':('histogram.csv','survival.csv','summary.csv')}
+NEXT = ('same_sticker','same_partner_star','different_star','intrastar_different_sticker')
+LIMIT = 64
+CXX = ('g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-x','c++')
+
+
+def preflight(smoke):
+    rows = table(DATA/'manifests/trajectories.csv')
+    need(rows==table(R6['R3_DIR']/'input_manifest.csv') and len(rows)==69,
+         'canonical and R3 inventories differ')
+    systems = {r['system_id']:r for r in table(DATA/'manifests/systems.csv')}
+    references = (R4['OUT']/'inputs.csv',R6['R3_DIR']/'history.csv',
+                  DATA/'analysis/dynamics/partner_persistence_v1/history.csv')
+    r4,r3,r5 = ({(r['system_id'],r['replica']):r for r in table(path)} for path in references)
+    need(len(r4)==69 and len(r3)==len(r5)==45 and len(systems)==23,'reference scope differs')
+    selected = []
+    for row in rows:
+        key = row['system_id'],row['replica']
+        if smoke and key not in ((CONTROL,'r001'),(ASSOC,'r001')):
+            continue
+        sid,rep = key
+        a = r4[key]
+        target = DATA/row['canonical_directory']
+        receipt_path = target/'validated.json'
+        need(target.resolve()==Path(row['original_directory']) and
+             digest(receipt_path)==row['receipt_sha256'],'canonical receipt differs')
+        receipt = read_json(receipt_path)
+        hashes = json.loads(row['output_sha256'])
+        need(a['history_sha256']==row['history_sha256']==receipt['identity']['history_sha256'] and
+             a['receipt_sha256']==row['receipt_sha256'] and
+             a['beads_sha256']==hashes['run.beads.bin'] and
+             a['com_sha256']==hashes['run.com_trajectory'],'R4 binding differs')
+        assoc = row['category']=='associating'
+        names = ['run.beads.bin','run.com_trajectory']
+        if assoc:
+            names += ['run.events','run.final_associations']
+        for name in names:
+            path = target/name
+            info = receipt['numerical']['endpoint']['files'][name]
+            need(hashes[name]==info['sha256']==receipt['output_sha256'][str(path.resolve())]
+                 and path.stat().st_size==info['size'],f'{name} binding differs')
+        sysdata = systems[sid]
+        job = dict(system_id=sid,replica=rep,history_sha256=row['history_sha256'],
+                   receipt_sha256=row['receipt_sha256'],folder=str(target.resolve()),
+                   hashes={k:hashes[k] for k in names},category=row['category'],
+                   geometry=sysdata['geometry'],f=int(sysdata['functionality']),
+                   n=int(sysdata['arm_length']),density=float(sysdata['polymer_density']),
+                   Ea=sysdata['Ea'],Ee=sysdata['Ee'],stars=int(a['stars']),beads=int(a['beads']),
+                   start=int(row['start_step']),end=int(row['end_step']),smoke=smoke)
+        if assoc:
+            job['r3'] = {k:int(r3[key][k]) for k in ('creations','breaks','initial_bonds',
+                         'right_censored','initial_still_active')}
+            job['r5'] = {k:int(r5[key][k]) for k in ('never_observed_bound','all_endpoint_rebindings')}
+        selected.append((row,job))
+    need(len(selected)==(2 if smoke else 69),'incorrect scope')
+    # Nonassociating references finish first in both bead stages.
+    selected.sort(key=lambda pair:(pair[1]['category']!='nonassociating',
+                                   pair[1]['system_id'],pair[1]['replica']))
+    sources = [*sorted(HERE.glob('*.txt')),R6['READER'],REVIEWS/'network_topology/R7.txt',
+               REVIEWS/'bond_network_rheology/SCAN.txt',REVIEWS/'molecular_transport/MSD.txt',
+               HERE.parents[1]/'analysis/analyze_campaign_structure.py',
+               HERE.parents[1]/'analysis/com_transport.py']
+    config = dict(mode='smoke' if smoke else 'production',inputs=[j for _,j in selected],
+                  sources={str(p.relative_to(R6['REPO'])):digest(p) for p in sources},
+                  references={str(p.relative_to(DATA)):digest(p) for p in references})
+    return selected,config
+
+
+def build(executable):
+    subprocess.run([*CXX,'-I',str(REVIEWS/'bond_network_rheology'),str(HERE/'FREE.txt'),
+                    '-o',str(executable)],check=True)
+    subprocess.run([*CXX,str(R6['READER']),'-o',str(executable.with_name('read_com'))],check=True)
+
+
+def bead_features(job,binary,work):
+    folder = Path(job['folder'])
+    paths = [folder/k for k in ('run.beads.bin','run.com_trajectory')]
+    pins = {}
+    for p in paths:
+        R3['pin'](p,job['hashes'][p.name],pins)
+
+    def coordinates(path,meta,scratch,retained,limited):
+        need(meta['origin_id']==str(folder/'run') and len(meta['molecule_ids'])==job['stars'],
+             'COM origin/molecules differ')
+        ids,raw = scratch/'ids',scratch/'com.bin'
+        ids.write_text(' '.join(map(str,meta['molecule_ids'])))
+        subprocess.run([binary.with_name('read_com'),path,raw,ids,str(job['start']),
+                        '10000','10000'],check=True)
+        return np.memmap(raw,mode='r',dtype=np.float64,shape=(10000,job['stars'],3))[9:10*retained:10]
+
+    result = G['scan'](*paths,job['start'],job['end'],job['f'],job['n'],
+                       R4['inspect_beads'],coordinates,work,LIMIT if job['smoke'] else None)
+    need(result[-2]==job['beads'] and
+         all(R3['signature'](p)==v for p,v in pins.items()),'bead data changed during read')
+    return result
+
+
+def conf(job,attempt,data):
+    time,features,rg2,shape,ids,arms,box,natoms,com_error = data
+    ext2 = np.square(features[:,:,:,:3],dtype=np.float64).sum(axis=-1)
+    ext = np.sqrt(ext2)
+    rg = np.sqrt(rg2)
+    within = ext.std(axis=2)
+    values = dict(rg2=rg2,rg=rg,arm2=ext2,arm=ext,asphericity=shape,within_star_arm_sd=within)
+    frame_rows = [dict(time=t,**{k:float(v[i].mean()) for k,v in values.items()})
+                  for i,t in enumerate(time)]
+    save(attempt/'frames.csv',frame_rows)
+    save(attempt/'stars.csv',[dict(star=int(m),**{k:float(v[:,i].mean()) for k,v in values.items()})
+                              for i,m in enumerate(ids)])
+    save(attempt/'arms.csv',[dict(star=int(m),arm=j+1,terminal=int(arms[i,j,-1]+1),
+                                 branch=int(arms[i,j,0]+1),mean_arm2=float(ext2[:,i,j].mean()),
+                                 mean_arm=float(ext[:,i,j].mean()),arm_sd=float(ext[:,i,j].std()))
+                             for i,m in enumerate(ids) for j in range(job['f'])])
+    distribution = []
+    for k,data in (('rg',rg),('arm',ext),('asphericity',shape)):
+        width = .02 if k=='asphericity' else .1
+        bins,counts = np.unique(np.floor(np.maximum(data,0)/width).astype(int),return_counts=True)
+        distribution.extend(dict(quantity=k,bin=int(b),lo=b*width,hi=(b+1)*width,count=int(c),
+                                 probability=int(c)/data.size) for b,c in zip(bins,counts))
+    save(attempt/'distributions.csv',distribution)
+    mean = {k:float(v.mean()) for k,v in values.items()}
+    for k,v in values.items():
+        mean[k+'_late_minus_early']=float(v[len(time)//2:].mean()-v[:len(time)//2].mean())
+    nstar = job['stars']/math.prod(box)
+    beads_per_star = job['f']*job['n']+1
+    rms = math.sqrt(mean['rg2'])
+    overlap = 3/(4*math.pi*rms**3)
+    save(attempt/'summary.csv',[dict(**mean,rg_rms=rms,arm_rms=math.sqrt(mean['arm2']),
+         rg_sd=float(rg.std()),arm_sd=float(ext.std()),frames=len(time),stars=job['stars'],
+         total_beads=natoms,polymer_beads=beads_per_star*job['stars'],beads_per_star=beads_per_star,
+         candidate_sites_per_star=job['f'],terminal_site_density=job['f']*nstar,active_sticker_density=job['f']*nstar
+         if job['category']=='associating' else 0.,star_density=nstar,box_x=box[0],box_y=box[1],
+         box_z=box[2],polymer_density=beads_per_star*nstar,geometry_nstar_overlap=overlap,
+         geometry_rhop_overlap=beads_per_star*overlap,geometry_overlap_ratio=nstar/overlap,
+         com_error=com_error)])
+    np.save(attempt/'features.npy',features,allow_pickle=False)
+
+
+def arm(job,attempt,feature,time):
+    vector = feature[:,:,:,:3]
+    modes = dict(arm_vector=(vector,False),star_mean_vector=(vector.mean(axis=2),False),
+                 extension=(np.linalg.norm(vector,axis=-1),True),internal_bend=(feature[:,:,:,3],True))
+    lags = np.r_[0.,time[1:]-time[0]]
+    times,rows = [],[]
+    for name,(x,center) in modes.items():
+        correlation = G['autocorrelation'](x,center)
+        tau,status = G['crossing'](lags,correlation)
+        integral,cutoff = G['integration'](lags,correlation)
+        halves = [G['crossing'](lags[:len(half)],G['autocorrelation'](half,center))
+                  for half in np.array_split(x,2,axis=0)]
+        times.append(dict(mode=name,first_lag=lags[1],first_c=finite(correlation[1]),
+                          final_lag=lags[-1],time_1e=tau,status=status,
+                          early_time_1e=halves[0][0],early_status=halves[0][1],
+                          late_time_1e=halves[1][0],late_status=halves[1][1],
+                          positive_integral=integral,integral_cutoff=cutoff))
+        rows.extend(dict(mode=name,lag=t,origins=len(time)-i,stars=job['stars'],
+                         arms_per_star=job['f'],C=finite(correlation[i]))
+                    for i,t in enumerate(lags))
+    save(attempt/'times.csv',times)
+    save(attempt/'correlations.csv',rows)
+
+
+def finite(v):
+    return float(v) if math.isfinite(v) else None
+
+
+def free(row,job,attempt,binary,work):
+    folder = Path(job['folder'])
+    pins = {}
+    for name in ('run.events','run.final_associations'):
+        R3['pin'](folder/name,job['hashes'][name],pins)
+    state = Path(row['production_initialization'])
+    initial = Path(row['e2_parent_prefix']+'.assoc_restart')
+    R3['pin'](state,row['initialization_sha256'],pins)
+    R3['pin'](initial,row['e2_associations_sha256'],pins)
+    geometry = R3['read_system'](state,2)
+    with (folder/'run.events').open() as stream:
+        headers = [next(stream) for _ in range(3)]
+    settings = dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+    settings.update(start_step=int(settings['start_step']),dt=float(settings['dt']),
+                    initial_state_seed=int(settings['initial_state_seed']))
+    need(settings['start_step']==job['start'] and settings['dt']==.01 and
+         settings['Nevery']=='100' and float(settings['Ee'])==float(job['Ee']) and
+         float(settings['Ea'])==float(job['Ea']),'chemistry origin or model differs')
+    pairs = R3['read_restart'](initial,geometry,settings)
+    stickers = geometry['stickers']
+    need(len(stickers)==job['f']*job['stars'] and len(geometry['stars'])==job['stars'],
+         'sticker count differs')
+    mapping = work/'map'
+    with mapping.open('x') as out:
+        print(job['start'],job['end'],max(stickers),len(stickers),len(pairs),file=out)
+        for a in sorted(stickers):
+            print(a,geometry['atom_to_star'][a],file=out)
+        for a,b in sorted(pairs):
+            print(a,b,file=out)
+    raw = subprocess.check_output([binary,mapping,folder/'run.events',folder/'run.final_associations'],
+                                  text=True)
+    need(all(R3['signature'](p)==v for p,v in pins.items()),'association inputs changed')
+    records = list(csv.reader(raw.splitlines()))
+    creations,breaks,initial,final,first,never,intra = map(int,records[0][1:])
+    h = [tuple(map(int,r[1:])) for r in records[1:]]
+    totals = [sum(r[i] for r in h) for i in range(1,6)]
+    ref = job['r3']
+    need(creations==ref['creations'] and breaks==ref['breaks'] and initial==ref['initial_bonds']
+         and final==ref['right_censored']+ref['initial_still_active'] and
+         never==job['r5']['never_observed_bound'] and totals[0]==job['r5']['all_endpoint_rebindings'],
+         'ordered episode totals disagree with R3/R5')
+    need(sum(totals)==2*breaks,'incident free episodes do not conserve')
+    km,median,tau,rmst = R3['survival']([(r[0],sum(r[1:5]),r[5]) for r in h],horizon=10000)
+    area = sum((b[0]-a[0])*a[1] for a,b in zip(km,km[1:])) if km[-1][1]<=1e-14 else None
+    completed = sum(totals[:4])
+    save(attempt/'histogram.csv',[dict(age=r[0],**dict(zip((*NEXT,'censored'),r[1:]))) for r in h])
+    save(attempt/'survival.csv',[dict(age=t,S=s,at_risk=n,events=b,censored=c) for t,s,n,b,c in km])
+    counts = {k+'_count':v for k,v in zip(NEXT,totals)}
+    fractions = {k+'_fraction':v/completed if completed else None for k,v in zip(NEXT,totals)}
+    save(attempt/'summary.csv',[dict(creations=creations,breaks=breaks,incident=2*breaks,
+         initially_free_completed=first,initially_free_censored=never,censored=totals[4],
+         completed=completed,mean_free=area,median_free=median,free_1e=tau,rmst_10000=rmst,
+         same_sweep=sum(sum(r[1:5]) for r in h if r[0]==0),
+         next_sweep=sum(sum(r[1:5]) for r in h if r[0]==1),
+         next_intrastar=intra,**counts,**fractions)])
+
+
+def measure(row,job,attempt,binary,stage,stride):
+    import time
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='kg-r8a-') as name:
+        work = Path(name)
+        if stage=='free_residence':
+            free(row,job,attempt,binary,work)
+        elif stage=='conformations':
+            conf(job,attempt,bead_features(job,binary,work))
+        else:
+            root = SMOKE if job['smoke'] else OUT
+            cache = DRIVER['completed'](R7['history_dir'](root/'conformations',job),job,'conformations')
+            if cache:
+                feature = np.load(cache[0]/'features.npy',mmap_mode='r',allow_pickle=False)
+                times = np.array([float(r['time']) for r in table(cache[0]/'frames.csv')])
+                need(len(times)==len(feature) and feature.shape[1:]==(job['stars'],job['f'],4),
+                     'derived arm cache differs')
+            else:
+                times,feature,*_ = bead_features(job,binary,work)
+            arm(job,attempt,feature,times)
+    outputs = {n:dict(bytes=(attempt/n).stat().st_size,sha256=digest(attempt/n)) for n in PRODUCTS[stage]}
+    atomic_json(attempt/'complete.json',dict(history=job,outputs=outputs,seconds=time.monotonic()-started))
+
+
+# Isolated reuse of R7 locking, manifests, authentication and per-history resume.
+DRIVER = runpy.run_path(str(REVIEWS/'network_topology/R7.txt'))
+DRIVER['run_stage'].__globals__.update(PRODUCTS=PRODUCTS,build=build,measure=measure)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    cli = ('check','smoke','conformations','arm-dynamics','free-residence','summarize','status')
+    for mode in cli:
+        modes.add_argument('--'+mode,action='store_true')
+    parser.add_argument('--smoke-output',action='store_true')
+    args = parser.parse_args()
+    need(not args.smoke_output or args.status,'invalid scope')
+    root = SMOKE if args.smoke or args.smoke_output else OUT
+    need(root.resolve()==root,'redirected result path')
+    if args.status:
+        for stage in PRODUCTS:
+            done,missing = DRIVER['collect'](root,stage,False)
+            print(f'{stage}: {len(done)}/{len(done)+len(missing)}' if done or missing else f'{stage}: unstarted')
+        print(f"Summaries: {(root/'summaries/complete.json').is_file()}")
+        return
+    if args.summarize:
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root)
+        return
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} authenticated bead histories, '
+          f'{sum(j["category"]=="associating" for _,j in inputs)} chemistry histories | {root}',flush=True)
+    if args.check:
+        with tempfile.TemporaryDirectory(prefix='kg-r8a-check-') as name:
+            build(Path(name)/'scanner')
+        print('PASS preflight, C++ readers and receipt bindings')
+        return
+    for stage in PRODUCTS:
+        if args.smoke or getattr(args,stage):
+            selected = [(r,j) for r,j in inputs if stage!='free_residence' or j['category']=='associating']
+            DRIVER['run_stage'](root,stage,selected,dict(config,inputs=[j for _,j in selected]),1)
+    if args.smoke:
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root)
+
+
+if __name__=='__main__':
+    main()
