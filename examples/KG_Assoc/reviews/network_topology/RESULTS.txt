@@ -1,0 +1,305 @@
+"""R7 history-level summaries and CSV-only editable figures."""
+from bisect import bisect_right
+from collections import defaultdict
+import math
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile, ZIP_DEFLATED
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE/'R7.txt'))
+stats = runpy.run_path(str(HERE.parent/'connectivity_scattering/RESULTS.txt'))['stats']
+need,save,table,digest,read_json = (R[k] for k in ('need','save','table','digest','read_json'))
+CENTRAL = 'F04_N010_RP080_'
+AGES = (0,1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,20000,
+        50000,100000,200000,500000,900000)
+
+
+def common(valid):
+    for attempt,record in valid:
+        job = record['history']
+        yield attempt,dict(system=job['system_id'],replica=job['replica']),job
+
+
+def mean(values):
+    return R['finite_mean'](float(x) for x in values if x not in ('',None))
+
+
+def summarize(rows,keys,fields):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[tuple(r[k] for k in keys)].append(r)
+    result = []
+    for group,values in sorted(groups.items()):
+        r = dict(zip(keys,group))
+        for field in fields:
+            data = [float(v[field]) for v in values if v[field] not in ('',None)
+                    and math.isfinite(float(v[field]))]
+            r.update(stats(field,data))
+        result.append(r)
+    return result
+
+
+def static_tables(valid):
+    histories, blocks, distributions = [],[],[]
+    for attempt,key,job in common(valid):
+        rows = table(attempt/'snapshots.csv')
+        fields = [k for k in rows[0] if k not in ('frame','time')]
+        result = dict(key,retained_frames=len(rows))
+        for field in fields:
+            avg = mean(r[field] for r in rows)
+            early = mean(r[field] for r in rows if int(r['frame'])<=5000)
+            late = mean(r[field] for r in rows if int(r['frame'])>5000)
+            sparse = mean(r[field] for r in rows if (int(r['frame'])-1)%20==0)
+            result.update({field:avg,'late_minus_early_'+field:late-early
+                           if late is not None and early is not None else None,
+                           'stride20_minus_retained_'+field:sparse-avg
+                           if sparse is not None and avg is not None else None})
+        histories.append(result)
+        blocks.extend(dict(key,**r) for r in table(attempt/'blocks.csv'))
+        grouped = defaultdict(dict)
+        for r in table(attempt/'distributions.csv'):
+            grouped[r['quantity']][int(r['x']),int(r['y'])] = int(r['count'])
+        for kind,h in grouped.items():
+            total = sum(h.values())
+            weights = sum(x*n for (x,y),n in h.items())
+            by_degree = defaultdict(int)
+            for (x,_),n in h.items():
+                by_degree[x] += n
+            for (x,y),count in sorted(h.items()):
+                distributions.append(dict(key,quantity=kind,x=x,y=y,count=count,
+                                          probability=count/(by_degree[x] if kind=="multiplicity_given_degree"
+                                                             else total),
+                                          star_weight=x*count/weights if weights and kind in
+                                          ('components','finite_components','audit_cluster') else None))
+    fields = [k for k in histories[0] if k not in ('system','replica')]
+    by_system = summarize(histories,('system',),fields)
+    # A missing bin is zero only when that history has a defined distribution.
+    bins = defaultdict(set)
+    support = defaultdict(set)
+    for r in distributions:
+        bins[r['system'],r['quantity']].add((r['x'],r['y']))
+        support[r['system'],r['quantity']].add(r['replica'])
+    present = {(r['system'],r['quantity'],r['replica'],r['x'],r['y']) for r in distributions}
+    for (system,kind),coords in bins.items():
+        for rep in support[system,kind]:
+            for x,y in coords:
+                if (system,kind,rep,x,y) not in present:
+                    distributions.append(dict(system=system,replica=rep,quantity=kind,x=x,y=y,
+                                              count=0,probability=0,star_weight=0 if kind in
+                                              ('components','finite_components','audit_cluster') else None))
+    hist_system = summarize(distributions,('system','quantity','x','y'),('probability','star_weight'))
+    multi_names = {'inter_bonds','intrastar_bonds','unused_stickers','pair_multiplicity',
+                   'multiplicity_given_degree','bridge_by_multiplicity','multi_cycle_rank'}
+    simple = [r for r in hist_system if r['quantity'] not in multi_names]
+    multi = [r for r in hist_system if r['quantity'] in multi_names]
+    return dict(static_histories=histories,static_systems=by_system,temporal_blocks=blocks,
+                history_distributions=distributions,simple_distributions=simple,multi_distributions=multi)
+
+
+def crossing(rows,name):
+    previous = None
+    target = math.exp(-1)
+    for r in sorted((r for r in rows if r['observable']==name),key=lambda r:int(r['lag'])):
+        if not r['value']:
+            previous = None
+            continue
+        t,value = int(r['lag']),float(r['value'])
+        if value<=target:
+            if previous is None:
+                return None,'below_at_first_supported'
+            p,a = previous
+            return p+(t-p)*(a-target)/(a-value),'resolved'
+        previous = t,value
+    return None,'unresolved'
+
+
+def dynamic_tables(valid):
+    histories,correlations,lifetimes,crossings = [],[],[],[]
+    for attempt,key,job in common(valid):
+        converted = table(attempt/'correlations.csv')
+        correlations.extend(dict(key,**r) for r in converted)
+        histories.append(dict(key,**table(attempt/'kinetics.csv')[0]))
+        for metric in ('degree','core','neighbor_jaccard','continuous_original_neighbors',
+                       'unchanged_neighbor_set','continuous_edge','bridge_endpoint_retention',
+                       'intermittent_edge','largest_jaccard'):
+            tau,status = crossing(converted,metric)
+            crossings.append(dict(key,observable=metric,time=tau,status=status))
+        grouped = defaultdict(list)
+        for row in table(attempt/'survival.csv'):
+            grouped[row['entity']].append(row)
+        for entity,rows in grouped.items():
+            times = [int(r['age']) for r in rows]
+            for t in AGES:
+                r = rows[bisect_right(times,t)-1]
+                survival = float(r['survival'])
+                if t>times[-1] and survival>0:
+                    survival = None
+                lifetimes.append(dict(key,entity=entity,time=t,survival=survival))
+    fields = [k for k in histories[0] if k not in ('system','replica')]
+    for r in crossings:
+        if r['time'] is None:
+            r['time'] = ''
+    return dict(kinetic_histories=histories,kinetic_systems=summarize(histories,('system',),fields),
+                history_correlations=correlations,
+                correlations=summarize(correlations,('system','observable','lag'),('value','observations')),
+                survival=summarize(lifetimes,('system','entity','time'),('survival',)),
+                persistence_histories=crossings,
+                persistence=summarize(crossings,('system','observable'),('time',)))
+
+
+def comparisons(data):
+    data_dir = R['DATA']
+    references = {
+        'transport':data_dir/'analysis/dynamics/walking_hopping_v1/results/system_summary.csv',
+        'mobility':data_dir/'analysis/dynamics/attached_detached_mobility_v1/results/ensemble_curves.csv',
+    }
+    transport = {r['system_id']:r for r in table(references['transport'])}
+    mobility = {r['system']:r for r in table(references['mobility'])
+                if r['frame']=='com_subtracted' and r['time']=='1000'}
+    static = {r['system']:r for r in data['static_systems']}
+    kinetic = {r['system']:r for r in data['kinetic_systems']}
+    times = {(r['system'],r['observable']):r for r in data['persistence']}
+    rows = []
+    for sid in sorted(static):
+        upstream = transport[sid]
+        rows.append(dict(system=sid,**{k:upstream[k] for k in (
+            'continuous_tau','partner_tau','stress_tau','viscosity','viscosity_reliability','D',
+            'mobility_400000','walk_rate','detach_rate')},
+            detached_msd_ratio_1000=mobility.get(sid,{}).get('MSD_ratio_mean'),
+            **{k:static[sid][k+'_mean'] for k in ('occupied_fraction','largest_fraction','core_fraction',
+                                                 'bridge_fraction','simple_cycle_rank','multi_cycle_rank')},
+            **{k+'_sd':static[sid][k+'_sd'] for k in ('occupied_fraction','largest_fraction','core_fraction')},
+            **{k:kinetic[sid][k+'_mean'] for k in ('edge_1e','bond_1e','parallel_break_fraction',
+                 'changed_edge_set_fraction','same_largest_fraction','nearly_same_largest_fraction',
+                 'still_connected_fraction','prior_nonbridge_fraction','largest_split_fraction')},
+            **{k+'_tau':times[sid,k]['time_mean'] for k in
+               ('core','continuous_original_neighbors','unchanged_neighbor_set')},
+            **{k+'_tau_histories':times[sid,k]['time_n'] for k in
+               ('core','continuous_original_neighbors','unchanged_neighbor_set')}))
+    return rows,{str(p.relative_to(data_dir)):digest(p) for p in references.values()}
+
+
+def report(path,data,smoke):
+    rows = data['comparison']
+    select = [r for r in rows if r['system'].startswith(CENTRAL)]
+    fmt = lambda x: '—' if x in (None,'') else f'{float(x):.4g}'
+    lines = ['# R7 network topology and rearrangement','',
+             f"Static and dynamic results cover {len(rows)} systems. History tables retain the independent replicas.",
+             '', '## Central controlled series','',
+             '| System | Occupied | Largest | 2-core | Bond 1/e (τ) | Edge 1/e (τ) | Core crossing (τ) | Stress time (τ) | Viscosity |',
+             '|---|---:|---:|---:|---:|---:|---:|---:|---:|']
+    for r in select:
+        lines.append('| '+' | '.join((r['system'].removeprefix(CENTRAL),*
+                     [fmt(r[k]) for k in ('occupied_fraction','largest_fraction','core_fraction',
+                                          'bond_1e','edge_1e','core_tau','stress_tau','viscosity')]))+' |')
+    lines+=['','## Turnover while connectivity persists','',
+             '| System | Interstar bond breaks leaving an edge | Structural intervals with an edge-set change | Largest membership Jaccard ≥ 0.95 | Endpoint-connected edge losses |',
+             '|---|---:|---:|---:|---:|']
+    for r in select:
+        lines.append('| '+' | '.join((r['system'].removeprefix(CENTRAL),*
+                     [fmt(r[k]) for k in ('parallel_break_fraction','changed_edge_set_fraction',
+                                          'nearly_same_largest_fraction','still_connected_fraction')]))+' |')
+    ea = [r for r in select if '_EE08_' in r['system']]
+    if len(ea)>1:
+        lines+=['','## Fixed Ee=8 comparison','',
+                 '| Observable | Range of Ea system means | Largest between-history SD |',
+                 '|---|---:|---:|']
+        for field in ('occupied_fraction','largest_fraction','core_fraction'):
+            values = [r[field] for r in ea]
+            spread = [r[field+'_sd'] for r in ea if r[field+'_sd'] is not None]
+            lines.append(f'| {field} | {min(values):.4g}–{max(values):.4g} | '
+                         f'{fmt(max(spread) if spread else None)} |')
+
+    correlations = []
+    for field in ('bond_1e','edge_1e','continuous_original_neighbors_tau',
+                  'unchanged_neighbor_set_tau','core_tau'):
+        pairs = [(float(r[field]),float(r['stress_tau'])) for r in rows
+                 if r[field] not in ('',None) and r['stress_tau'] not in ('',None)
+                 and float(r[field])>0 and float(r['stress_tau'])>0]
+        if len(pairs)>=3:
+            from statistics import StatisticsError, correlation
+            try:
+                pairing = correlation(*(tuple(math.log(v) for v in column)
+                                        for column in zip(*pairs)))
+            except StatisticsError:
+                continue
+            correlations.append((field,len(pairs),pairing))
+    if correlations:
+        lines+=['','## Descriptive timescale comparison','',
+                 'Pearson r uses log times across systems with both measurements. '
+                 'Different observables can have different resolved subsets.',
+                 '', '| Observable versus stress time | Systems | r |','|---|---:|---:|']
+        lines.extend(f'| {field} | {n} | {value:.3g} |' for field,n,value in correlations)
+    lines+=['','Static history tables report early-to-late shifts and ten chronological blocks. '
+             'Assess an Ea trend against between-history variation and within-history drift. '
+             'Static stability alone does not establish equilibration. Bond and edge continuous '
+             'survival use observed births with right censoring. Snapshot structural correlations '
+             'resolve endpoints at the recorded structural stride. The 2-core is a graph '
+             'statistic. Mechanical stress bearing requires separate evidence. Blank crossing '
+             'times indicate the sampled curve did not bracket 1/e.']
+    if smoke:
+        rows = data['static_histories']
+        lines+=['','## Nested snapshot sampling check','',
+                 'Retaining every 20th frame is compared with every fifth frame on the same history.',
+                 '', '| Observable | Dense mean | Coarse minus dense |','|---|---:|---:|']
+        for k in ('largest_fraction','core_fraction','bridge_fraction','simple_cycle_rank','multi_cycle_rank'):
+            lines.append(f"| {k} | {fmt(rows[0][k])} | {fmt(rows[0]['stride20_minus_retained_'+k])} |")
+        lines+=['','Single-history smoke. Ensemble conclusions await manual execution.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def publish(root):
+    results = root/'summaries'
+    valid = {}
+    identities = {}
+    for stage in ('static','dynamic'):
+        done,missing = R['collect'](root,stage,True)
+        need(done and not missing,f'finish {stage} before summarizing')
+        valid[stage] = done
+        identities[stage] = {r['history']['history_sha256']:r['outputs'] for _,r in done}
+    need(set(identities['static'])==set(identities['dynamic']),'stage scope differs')
+    if results.exists():
+        seal = read_json(results/'complete.json')
+        need(results.resolve()==results and seal['histories']==identities and
+             all(digest(results/n)==v for n,v in seal['files'].items()),'summary seal differs')
+        return
+    with tempfile.TemporaryDirectory(dir=root,prefix='.r7-summary-') as name:
+        pending = Path(name)/'summaries'
+        pending.mkdir()
+        data = dict(static_tables(valid['static']),**dynamic_tables(valid['dynamic']))
+        data['comparison'],reference_hashes = comparisons(data)
+        for key,rows in data.items():
+            save(pending/(key+'.csv'),rows)
+        report(pending/'report.md',data,root==R['SMOKE'])
+        figures = pending/'figures'
+        figures.mkdir()
+        central = [r['system'] for r in data['comparison'] if r['system'].startswith(CENTRAL)]
+        all_systems = [r['system'] for r in data['comparison']]
+        plans = [('degree_and_multiplicity','distributions',central),
+                 ('bridges_core_cycles','static',all_systems),
+                 ('bond_edge_survival','survival',central),
+                 ('neighbor_and_structural_persistence','correlation',central),
+                 ('connectivity_during_turnover','turnover',all_systems),
+                 ('persistence_stress_viscosity','comparison',central)]
+        template = (HERE/'PLOT.txt').read_text()
+        for filename,kind,systems in plans:
+            if not systems:
+                continue
+            path = figures/(filename+'.py')
+            path.write_text('"""Regenerate the R7 figure from summary CSVs."""\n'
+                            f'KIND={kind!r}\nSYSTEMS={systems!r}\n'+template)
+            subprocess.run([sys.executable,str(path)],cwd=figures,check=True)
+        with ZipFile(pending/'r7_review_figures.zip','x',ZIP_DEFLATED) as archive:
+            inputs = ('comparison.csv','simple_distributions.csv','multi_distributions.csv',
+                      'static_systems.csv','survival.csv','correlations.csv')
+            for path in [pending/'report.md',*(pending/n for n in inputs),*sorted(figures.iterdir())]:
+                archive.write(path,path.relative_to(pending))
+        files = {str(p.relative_to(pending)):digest(p) for p in pending.rglob('*') if p.is_file()}
+        R['atomic_json'](pending/'complete.json',dict(histories=identities,files=files,references=reference_hashes))
+        os.rename(pending,results)
+    print(f'PASS summaries at {results}',flush=True)

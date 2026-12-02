@@ -1,0 +1,140 @@
+"""Small graph/replay fixtures and portable figure regeneration."""
+import csv
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parents[1]
+R = runpy.run_path(str(HERE/'R7.txt'))
+
+
+def fixtures(work):
+    scanner = work/'scanner'
+    R['build'](scanner)
+    code = scanner.with_suffix('.cpp').read_text().split('#include "READER.txt"')[0]
+    test = work/'graph.cpp'
+    test.write_text(code+r'''
+#include <cassert>
+int main() {
+  Network network(9);
+  for (auto [a,b] : {std::pair{0,1},{1,2},{2,0},{2,3},{3,4},{4,5},{5,3},{5,6},{7,8}}) {
+    network.update(a,b,true,true);
+    network.update(b,a,true,true);
+  }
+  network.update(2,3,true,true);
+  network.update(3,2,true,true);
+  network.update(6,6,true,true);
+  Graph g(network);
+  Topology t(g);
+  assert(g.edges.size()==9 && t.sizes.size()==2 && t.sizes[t.largest]==7);
+  assert(g.edges.size()-g.n+t.sizes.size()==2);
+  int multi=0;
+  for (auto e : g.edges) multi+=e.m;
+  assert(multi-g.n+t.sizes.size()==3);
+  assert(std::accumulate(t.bridge.begin(),t.bridge.end(),0)==3);
+  assert(std::accumulate(t.articulation.begin(),t.articulation.end(),0)==3);
+  assert(std::accumulate(t.core.begin(),t.core.end(),0)==6);
+  assert(t.core[2] && t.core[3] && !t.core[6]);
+  std::sort(t.blocks.begin(),t.blocks.end());
+  assert((t.blocks==std::vector<int>{2,2,2,3,3}));
+  for (std::size_t i=0;i<g.edges.size();++i)
+    if (g.edges[i].m==2) assert(t.bridge[i] && t.split[i]==4);
+  Network empty(3);
+  Graph isolates(empty);
+  Topology iso(isolates);
+  assert(iso.sizes.size()==3 && iso.blocks.empty() && iso.core[0]==0);
+
+  Network live(2);
+  Dynamic d;
+  d.edge.horizon=d.bond.horizon=1000;
+  auto apply=[&](int a,int b,bool make,bool seed,int now) {
+    d.event(live,a,b,0,1,make,seed,now);
+    live.update(0,1,make,seed);
+    live.update(1,0,make,seed);
+  };
+  apply(1,3,true,true,0);
+  apply(2,4,true,true,0);
+  Snapshot s0(live,d.edge);
+  apply(1,3,false,false,200);
+  Snapshot s1(live,d.edge);
+  NeighborLag stable;
+  stable.add(s0,s1);
+  assert(stable.continuous_edge.sum==2 && stable.unchanged.sum==2 && d.edge.deaths==0);
+  apply(2,4,false,false,250);
+  apply(1,3,true,false,250);
+  Snapshot s2(live,d.edge);
+  NeighborLag changed;
+  changed.add(s0,s2);
+  assert(changed.instant_edge.sum==2 && changed.continuous_edge.sum==0);
+  assert(changed.jaccard.sum==2 && changed.unchanged.sum==0);
+  assert(d.edge.returned[0]==1 && d.edge.eligible[0]==1 && d.edge.initial_breaks==1);
+  assert(d.parallel_breaks==1 && d.edge.deaths==1 && d.return_neighbor==2);
+  d.edge.finish("edge");
+  assert(d.edge.intervals[750][1]==1);
+  Correlation c;
+  c.add(1,3); c.add(2,2); c.add(3,1);
+  assert(c.value()==-1);
+}
+''')
+    subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-I',str(HERE),
+                    '-I',str(HERE.parent/'bond_network_rheology'),str(test),'-o',str(work/'test')],
+                   check=True)
+    subprocess.run([str(work/'test')],check=True)
+    (work/'map').write_text('0 30000 6 3 6 2\n1 1\n2 1\n3 2\n4 2\n5 3\n6 3\n1 3\n2 4\n')
+    (work/'events').write_text('15000 150 B 1 3 1 2\n20000 200 B 2 4 1 2\n'
+                              '20000 200 C 1 3 1 2\n')
+    (work/'top').write_text('FRAME 10000 100 2\n1 3 1 2\n2 4 1 2\n'
+                           'FRAME 20000 200 1\n1 3 1 2\nFRAME 30000 300 1\n1 3 1 2\n')
+    (work/'final').write_text('1 3 1 2\n')
+    argv = [scanner,work/'map',work/'events',work/'top',work/'final','dynamic','1']
+    measured = subprocess.check_output(argv,text=True)
+    rows = list(csv.reader(measured.splitlines()))
+    assert ['events','1','2','2','2','2','2'] in rows
+    assert ['life','edge','100','0','1'] in rows
+    assert ['return','edge','1','1','1'] in rows
+    assert any(r[:3]==['correlation','continuous_edge','100'] and float(r[4])==.5 for r in rows)
+    static = subprocess.check_output([scanner,work/'map',work/'top','static','2'],text=True)
+    rows = list(csv.reader(static.splitlines()))
+    assert [int(r[1]) for r in rows if r[0]=='S']==[1,3]
+    assert ['H','audit_cluster','1','0','3'] in rows
+    (work/'final').write_text('2 4 1 2\n')
+    failed = subprocess.run(argv,capture_output=True,text=True)
+    assert failed.returncode and 'topology pair differs' in failed.stderr
+
+    job = dict(system_id='test',replica='r001')
+    parent = work/'attempts'
+    first = R['fresh_attempt'](parent)
+    assert R['completed'](parent,job,'static') is None
+    outputs = {}
+    second = R['fresh_attempt'](parent)
+    for n in R['PRODUCTS']['static']:
+        (second/n).write_text(n)
+        outputs[n] = dict(bytes=len(n),sha256=R['digest'](second/n))
+    R['atomic_json'](second/'complete.json',dict(history=job,outputs=outputs))
+    assert R['completed'](parent,job,'static')[0]==second
+    (second/'blocks.csv').write_text('corrupt')
+    assert R['completed'](parent,job,'static') is None and first.exists()
+    print('PASS graph, bridge/core/block, ordered lifetimes, snapshots and safe restart checks')
+
+
+def figures(work):
+    root = R['SMOKE']/'summaries'
+    target = work/'figures'
+    with ZipFile(root/'r7_review_figures.zip') as archive:
+        assert archive.testzip() is None
+        archive.extractall(work)
+    scripts = sorted(target.glob('*.py'))
+    assert len(scripts)==6
+    for dest in scripts:
+        script = root/'figures'/dest.name
+        subprocess.run([sys.executable,str(dest)],cwd=target,check=True)
+        for ext in ('.pdf','.png'):
+            assert R['digest'](dest.with_suffix(ext))==R['digest'](script.with_suffix(ext))
+    print('PASS six byte-identical figure sets from summary CSVs')
+
+
+with tempfile.TemporaryDirectory() as name:
+    (figures if sys.argv[1:]==['--figures'] else fixtures)(Path(name))

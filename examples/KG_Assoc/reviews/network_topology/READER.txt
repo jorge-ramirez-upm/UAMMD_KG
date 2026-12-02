@@ -1,0 +1,68 @@
+std::vector<State> replay(char**,int&,int&);
+Static statics;
+Dynamic dynamics;
+
+void read_static(const char* map_path,const char* topology,int stride) {
+  std::ifstream mapping(map_path);
+  int start,end,atoms,stars,stickers,initial;
+  check(bool(mapping>>start>>end>>atoms>>stars>>stickers>>initial) &&
+        stars>0 && atoms>0 && end>start && (end-start)%10000==0,"invalid static mapping");
+  std::vector<int> molecule(atoms+1,-1),valence(stars);
+  for (int k=0;k<stickers;++k) {
+    int a,m;
+    check(bool(mapping>>a>>m) && a>0 && a<=atoms && molecule[a]<0 && 0<m && m<=stars,
+          "invalid sticker map");
+    molecule[a]=m-1;
+    ++valence[m-1];
+  }
+  std::vector<int> occupied(atoms+1);
+  File stream(topology);
+  int frame=0;
+  while (char* cursor=stream.next()) {
+    check(std::string(cursor,6)=="FRAME ","missing topology frame");
+    cursor+=6;
+    const int step=integer(cursor);
+    skip_time(cursor);
+    const int pairs=integer(cursor);
+    ++frame;
+    check(step==start+frame*10000 && 2*pairs<=stickers && step<=end,"wrong topology cadence");
+    Network net(stars);
+    std::vector<int> intra(stars);
+    for (int k=0;k<pairs;++k) {
+      cursor=stream.next();
+      check(cursor,"truncated topology");
+      const auto p=read_pair(cursor);
+      check(p.a>0 && p.a<p.b && p.b<=atoms && p.mol_a>0 && p.mol_b>0 &&
+            molecule[p.a]==p.mol_a-1 && molecule[p.b]==p.mol_b-1 &&
+            occupied[p.a]!=frame && occupied[p.b]!=frame,"invalid topology sticker pair");
+      occupied[p.a]=occupied[p.b]=frame;
+      const int a=p.mol_a-1,b=p.mol_b-1;
+      if (a==b) ++intra[a];
+      else {
+        ++net.neighbors[a][b];
+        ++net.neighbors[b][a];
+      }
+    }
+    statics.sample(frame,net,intra,valence,stride,true);
+  }
+  check(frame==(end-start)/10000,"missing topology frames");
+  statics.finish();
+}
+
+int main(int argc,char** argv) try {
+  check(argc==5 || argc==7,"usage: scanner map events topology final dynamic stride, or map topology static stride");
+  const int stride=std::stoi(argv[argc-1]);
+  check(stride>0,"invalid stride");
+  std::cout << std::setprecision(17);
+  if (argc==5 && std::string(argv[3])=="static") read_static(argv[1],argv[2],stride);
+  else {
+    check(argc==7 && std::string(argv[5])=="dynamic","invalid stage");
+    dynamics.stride=stride;
+    int stars=0,frames=0;
+    replay(argv,stars,frames);
+    dynamics.finish();
+  }
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

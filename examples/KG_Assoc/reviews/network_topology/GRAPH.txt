@@ -1,0 +1,268 @@
+// Sparse undirected simple graph. Multiplicities remain on its undirected edges.
+struct Graph {
+  struct Edge { int a,b,m; };
+  int n;
+  std::vector<Edge> edges;
+  std::vector<std::vector<std::pair<int,int>>> adj;
+  explicit Graph(const Network& network) : n(network.stars),adj(n) {
+    for (int a=0;a<n;++a) for (auto [b,m] : network.neighbors[a]) {
+      if (a>=b) continue;
+      const int i=edges.size();
+      edges.push_back({a,b,m});
+      adj[a].push_back({b,i});
+      adj[b].push_back({a,i});
+    }
+  }
+};
+
+struct Topology {
+  const Graph& g;
+  std::vector<int> component, sizes, core, articulation, bridge, split, subtree, discovery, low;
+  std::vector<int> blocks, block_edges;
+  int clock=0,largest=0;
+
+  explicit Topology(const Graph& graph,bool detailed=true)
+      : g(graph),component(g.n,-1),core(g.n),articulation(g.n),bridge(g.edges.size()),
+        split(g.edges.size()),subtree(g.n),discovery(g.n,-1),low(g.n) {
+    for (int i=0;i<g.n;++i) {
+      if (component[i]>=0) continue;
+      sizes.push_back(0);
+      if (detailed) dfs(i,-1,sizes.size()-1);
+      else {
+        std::vector<int> queue{i};
+        component[i]=sizes.size()-1;
+        for (std::size_t j=0;j<queue.size();++j) {
+          for (auto [b,e] : g.adj[queue[j]]) if (component[b]<0) {
+            component[b]=component[i];
+            queue.push_back(b);
+          }
+        }
+        sizes.back()=queue.size();
+      }
+      if (sizes.back()>sizes[largest]) largest=sizes.size()-1;
+    }
+    if (!detailed) return;
+    std::vector<int> degree(g.n),queue;
+    for (int a=0;a<g.n;++a) {
+      core[a]=1;
+      degree[a]=g.adj[a].size();
+      if (degree[a]<2) queue.push_back(a);
+    }
+    for (std::size_t i=0;i<queue.size();++i) {
+      const int a=queue[i];
+      core[a]=0;
+      for (auto [b,e] : g.adj[a]) if (--degree[b]==1) queue.push_back(b);
+    }
+  }
+
+  void dfs(int a,int parent,int label) {
+    component[a]=label;
+    ++sizes[label];
+    discovery[a]=low[a]=clock++;
+    subtree[a]=1;
+    int children=0;
+    for (auto [b,e] : g.adj[a]) {
+      if (e==parent) continue;
+      if (discovery[b]>=0) {
+        low[a]=std::min(low[a],discovery[b]);
+        if (discovery[b]<discovery[a]) block_edges.push_back(e);
+        continue;
+      }
+      ++children;
+      const auto base=block_edges.size();
+      block_edges.push_back(e);
+      dfs(b,e,label);
+      subtree[a]+=subtree[b];
+      low[a]=std::min(low[a],low[b]);
+      if (low[b]>discovery[a]) {
+        bridge[e]=1;
+        split[e]=subtree[b];
+      }
+      if (low[b]>=discovery[a]) {
+        if (parent>=0) articulation[a]=1;
+        // A connected block's vertex count is counted from its edge endpoints.
+        std::vector<int> nodes;
+        for (std::size_t j=base;j<block_edges.size();++j) {
+          const auto& edge=g.edges[block_edges[j]];
+          nodes.push_back(edge.a);
+          nodes.push_back(edge.b);
+        }
+        // Discovery indices make a linear membership mark without sorting.
+        for (int node : nodes) subtree_mark(node,e);
+        blocks.push_back(block_size);
+        block_size=0;
+        block_edges.resize(base);
+      }
+    }
+    if (parent<0 && children>1) articulation[a]=1;
+  }
+ private:
+  std::vector<int> block_marks=std::vector<int>(g.n,-1);
+  int block_size=0;
+  void subtree_mark(int node,int tag) {
+    if (block_marks[node]!=tag) {
+      block_marks[node]=tag;
+      ++block_size;
+    }
+  }
+};
+
+using Hist=std::map<std::tuple<std::string,int,int>,long long>;
+
+double divide(double a,double b) {
+  return b ? a/b : std::numeric_limits<double>::quiet_NaN();
+}
+
+struct Static {
+  Hist h;
+  std::array<long long,7> audit{};
+  int check_frames=0;
+  void sample(int frame,const Network& net,const std::vector<int>& intra,
+              const std::vector<int>& valence,int stride,bool audit_all) {
+    const bool retained=(frame-1)%stride==0;
+    if (!retained && !audit_all) return;
+    Graph g(net);
+    Topology t(g,retained);
+    int multi=0,loops=0,isolated=0,multibonds=0;
+    for (auto e : g.edges) {
+      multi+=e.m;
+      if (e.m>1) multibonds+=e.m;
+    }
+    for (int a=0;a<g.n;++a) {
+      loops+=intra[a];
+      isolated+=g.adj[a].empty();
+    }
+    const int simple=g.edges.size(),components=t.sizes.size();
+    const int mu=simple-g.n+components,multi_mu=multi-g.n+components;
+    check(mu>=0 && multi_mu-mu==multi-simple,"invalid cycle rank");
+    const int large=t.sizes[t.largest];
+    ++check_frames;
+    std::array<long long,7> sums{multi+loops,loops,multi,multi-simple,mu,components,large};
+    for (std::size_t j=0;j<audit.size();++j) audit[j]+=sums[j];
+    if (audit_all) {
+      for (int size : t.sizes) ++h[{"audit_cluster",size,0}];
+    }
+    if (!retained) return;
+    const auto bump=[&](const char* name,int a,int b=0) { ++h[{name,a,b}]; };
+    for (int c=0;c<components;++c) {
+      bump("components",t.sizes[c]);
+      if (c!=t.largest) bump("finite_components",t.sizes[c]);
+    }
+    bump("largest_size",large);
+    bump("simple_cycle_rank",mu);
+    bump("multi_cycle_rank",multi_mu);
+    for (int size : t.blocks) bump("biconnected_block",size);
+    int nc=0,ec=0,bc=0,ac=0,largest_bridges=0,core_bridges=0,core_articulations=0;
+    int single_bridges=0,cycle_nodes=0,largest_core=0;
+    double degree_sum=0,degree_square=0,degree_product=0;
+    std::vector<int> depth(g.n,-1),queue;
+    std::vector<int> bridge_groups(g.n);
+    std::iota(bridge_groups.begin(),bridge_groups.end(),0);
+    for (int a=0;a<g.n;++a) {
+      int bonds=0,degree=g.adj[a].size();
+      bool cycle=false;
+      for (auto [b,e] : g.adj[a]) {
+        bonds+=g.edges[e].m;
+        cycle|=!t.bridge[e];
+        bump("multiplicity_given_degree",degree,g.edges[e].m);
+      }
+      cycle_nodes+=cycle;
+      bump("degree",degree);
+      bump("inter_bonds",bonds);
+      bump("intrastar_bonds",intra[a]);
+      check(bonds+2*intra[a]<=valence[a],"invalid sticker occupancy");
+      bump("unused_stickers",valence[a]-bonds-2*intra[a]);
+      if (t.component[a]==t.largest) bump("largest_degree",degree);
+      if (t.articulation[a]) {
+        ++ac;
+        bump("articulation_degree",degree);
+
+      }
+      if (t.core[a]) {
+        ++nc;
+        largest_core+=t.component[a]==t.largest;
+        depth[a]=0;
+        queue.push_back(a);
+        int d=0;
+        for (auto [b,e] : g.adj[a]) d+=t.core[b];
+        bump("core_degree",d);
+      }
+    }
+    for (std::size_t i=0;i<queue.size();++i) for (auto [b,e] : g.adj[queue[i]]) if (depth[b]<0) {
+      depth[b]=depth[queue[i]]+1;
+      queue.push_back(b);
+    }
+    std::vector<unsigned char> outside(g.n);
+    for (int a=0;a<g.n;++a) {
+      if (depth[a]>0) bump("dangling_depth",depth[a]);
+      if (depth[a]==0 || outside[a]) continue;
+      std::vector<int> branch{a};
+      outside[a]=1;
+      for (std::size_t i=0;i<branch.size();++i) for (auto [b,e] : g.adj[branch[i]]) {
+        if (!outside[b] && depth[b]!=0) {
+          outside[b]=1;
+          branch.push_back(b);
+        }
+      }
+      bump(depth[a]<0 ? "coreless_tree_size" : "dangling_size",branch.size());
+    }
+    if (nc) {
+      Network induced(g.n);
+      for (auto [a,b,m] : g.edges) if (t.core[a] && t.core[b]) {
+        induced.neighbors[a][b]=m;
+        induced.neighbors[b][a]=m;
+      }
+      const Graph core_graph(induced);
+      const Topology core_topology(core_graph);
+      core_articulations=std::accumulate(core_topology.articulation.begin(),
+                                         core_topology.articulation.end(),0);
+    }
+    for (int i=0;i<simple;++i) {
+      auto [a,b,m]=g.edges[i];
+      const int x=g.adj[a].size(),y=g.adj[b].size();
+      degree_sum+=x+y;
+      degree_square+=x*x+y*y;
+      degree_product+=x*y;
+      bump("pair_multiplicity",m);
+      bump("bridge_by_multiplicity",m,t.bridge[i]);
+      const bool both=t.core[a] && t.core[b];
+      ec+=both;
+      if (t.bridge[i]) {
+        ++bc;
+        single_bridges+=m==1;
+        core_bridges+=both;
+        largest_bridges+=t.component[a]==t.largest;
+        const int other=t.sizes[t.component[a]]-t.split[i];
+        bump("bridge_split",std::min(t.split[i],other),std::max(t.split[i],other));
+        if (t.component[a]==t.largest)
+          bump("largest_bridge_split",std::min(t.split[i],other),std::max(t.split[i],other));
+      } else {
+        const int ra=root(bridge_groups,a),rb=root(bridge_groups,b);
+        bridge_groups[ra]=rb;
+      }
+    }
+    std::vector<int> group_size(g.n);
+    for (int a=0;a<g.n;++a) ++group_size[root(bridge_groups,a)];
+    for (int count : group_size) if (count) bump("bridge_connected_size",count);
+    const double m=divide(degree_sum,2*simple);
+    const double assortment=divide(divide(degree_product,simple)-m*m,
+                                   divide(degree_square,2*simple)-m*m);
+    check(int(std::count_if(group_size.begin(),group_size.end(),[](int v){return v>0;}))==components+bc,
+          "invalid bridge groups");
+    std::cout << "S," << frame << ',' << simple << ',' << multi << ',' << loops << ',' << components
+              << ',' << large << ',' << isolated << ',' << mu << ',' << multi_mu << ',' << bc << ','
+              << ac << ',' << nc << ',' << ec << ',' << largest_bridges << ',' << core_bridges << ','
+              << core_articulations << ',' << multibonds << ',' << assortment << ',' << single_bridges
+              << ',' << cycle_nodes << ',' << largest_core << '\n';
+  }
+
+  void finish() const {
+    for (const auto& [key,count] : h) {
+      const auto& [kind,a,b]=key;
+      std::cout << "H," << kind << ',' << a << ',' << b << ',' << count << '\n';
+    }
+    std::cout << "audit," << check_frames;
+    for (auto value : audit) std::cout << ',' << value;
+    std::cout << '\n';
+  }
+};

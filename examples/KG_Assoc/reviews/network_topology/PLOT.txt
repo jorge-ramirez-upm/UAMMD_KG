@@ -1,0 +1,118 @@
+DPI = 150
+FORMATS = ('pdf','png')
+FONT_SIZE = 9
+
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(name):
+    with (Path(__file__).resolve().parents[1]/(name+'.csv')).open() as stream:
+        return [r for r in csv.DictReader(stream) if r['system'] in SYSTEMS]
+
+
+def numbers(rows,key):
+    return np.array([float(r[key]) if r[key] else np.nan for r in rows])
+
+
+def labels(sid):
+    return sid.removeprefix('F04_N010_RP080_')
+
+
+def main():
+    plt.rcParams.update({'font.size':FONT_SIZE})
+    if KIND in ('distributions','survival','correlation'):
+        if KIND=='distributions':
+            panels = [
+                (read('simple_distributions'),'quantity','degree','x','probability','Distinct neighbors'),
+                (read('multi_distributions'),'quantity','pair_multiplicity','x','probability','Bonds per edge'),
+                (read('simple_distributions'),'quantity','dangling_depth','x','probability','Dangling depth'),
+                (read('multi_distributions'),'quantity','intrastar_bonds','x','probability','Intrastar bonds'),
+            ]
+        elif KIND=='survival':
+            rows = read('survival')
+            panels = [(rows,'entity',q,'time','survival',q+' continuous survival') for q in ('bond','edge')]
+        else:
+            rows = read('correlations')
+            panels = [(rows,'observable',q,'lag','value',label) for q,label in (
+                ('neighbor_jaccard','Neighbor Jaccard'),
+                ('continuous_original_neighbors','All original neighbors continuous'),
+                ('intermittent_edge','Intermittent edge retention'),
+                ('core','2-core endpoint correlation'),
+                ('bridge_endpoint_retention','Bridge endpoint retention'),
+                ('largest_jaccard','Largest component Jaccard'))]
+        cols = 2
+        fig,axes = plt.subplots((len(panels)+1)//2,cols,squeeze=False,layout='constrained',
+                                figsize=(9.2,3.2*((len(panels)+1)//2)))
+        for ax,(rows,k,kind,x,y,label) in zip(axes.flat,panels):
+            for i,sid in enumerate(SYSTEMS):
+                selected = sorted((r for r in rows if r['system']==sid and r[k]==kind),
+                                  key=lambda r:int(r[x]))
+                if KIND=='survival':
+                    selected = [r for r in selected if int(r[x])>0]
+                times = numbers(selected,x)
+                values = numbers(selected,y+'_mean')
+                lo,hi = (numbers(selected,y+'_'+b) for b in ('lo95','hi95'))
+                if KIND=='survival':
+                    values = np.where(values>0,values,np.nan)
+                    lo = np.where(lo>0,lo,np.nan)
+                    hi = np.where(hi>0,hi,np.nan)
+                color = f'C{i%10}'
+                ax.plot(times,values,color=color,marker='.' if KIND=='distributions' else None,
+                        label=labels(sid))
+                ax.fill_between(times,lo,hi,color=color,alpha=.12)
+            if KIND in ('survival','correlation'):
+                ax.set_xscale('log')
+                ax.set_xlabel('Lag or age (τ)')
+            if KIND=='survival':
+                ax.set_yscale('log')
+            ax.set_title(label)
+        axes[0,0].legend(fontsize=7,ncol=2)
+    else:
+        static = KIND=='static'
+        data = read('static_systems' if static else 'comparison')
+        lookup = {r['system']:r for r in data}
+        rows = [lookup[s] for s in SYSTEMS]
+        groups = {
+            'static': [('largest_fraction','core_fraction','occupied_fraction'),
+                       ('bridge_fraction','articulation_fraction','multibond_fraction'),
+                       ('simple_cycle_rank','multi_cycle_rank')],
+            'turnover': [('parallel_break_fraction','changed_edge_set_fraction'),
+                         ('same_largest_fraction','nearly_same_largest_fraction'),
+                         ('still_connected_fraction','prior_nonbridge_fraction')],
+            'comparison': [('continuous_tau','partner_tau','edge_1e'),
+                           ('stress_tau','continuous_original_neighbors_tau',
+                            'unchanged_neighbor_set_tau','core_tau'),('viscosity',)],
+        }[KIND]
+        fig,axes = plt.subplots(3,1,sharex=True,layout='constrained',figsize=(11,8))
+        xx = np.arange(len(SYSTEMS))
+        for ax,fields in zip(axes,groups):
+            for field in fields:
+                key = field+'_mean' if static else field
+                value = numbers(rows,key)
+                if KIND=='comparison':
+                    value = np.where(value>0,value,np.nan)
+                    ax.set_yscale('log')
+                if static:
+                    error = numbers(rows,field+'_sd')
+                    ax.errorbar(xx,value,yerr=error if np.isfinite(error).any() else None,
+                                marker='o',label=field.replace('_',' '))
+                else:
+                    ax.plot(xx,value,'o-',label=field.replace('_',' '))
+            ax.legend(fontsize=7,ncol=2)
+        axes[-1].set_xticks(xx,labels=[labels(s) for s in SYSTEMS],rotation=35,ha='right')
+        if KIND=='comparison':
+            axes[0].set_ylabel('Time (τ)')
+            axes[1].set_ylabel('Time (τ)')
+            axes[2].set_ylabel('Viscosity (reduced units)')
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R7'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()

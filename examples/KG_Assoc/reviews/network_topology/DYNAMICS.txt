@@ -1,0 +1,308 @@
+using Key=std::uint64_t;
+Key pair_key(int a,int b) {
+  return (Key(std::min(a,b))<<32)|unsigned(std::max(a,b));
+}
+
+struct Lifetimes {
+  struct Active { int birth; int version; };
+  std::unordered_map<Key,Active> live;
+  std::unordered_map<Key,int> recent;
+  std::deque<std::pair<Key,int>> expiry;
+  std::map<int,std::array<long long,2>> intervals;
+  std::map<int,long long> waits,birth_waits;
+  static constexpr std::array<int,4> windows{1,10,100,1000};
+  std::array<long long,4> returned{},eligible{};
+  long long births=0,deaths=0,initial=0,initial_breaks=0,initial_end=0;
+  int version=0,last_death=-1,last_birth=-1;
+  int horizon=0;
+
+  void update(Key key,bool make,bool seed,int now) {
+    while (!expiry.empty() && now-expiry.front().second>windows.back()) {
+      const auto [old,t]=expiry.front();
+      const auto found=recent.find(old);
+      if (found!=recent.end() && found->second==t) recent.erase(found);
+      expiry.pop_front();
+    }
+    if (make) {
+      check(live.emplace(key,Active{seed ? -1 : now,++version}).second,"duplicate lifetime birth");
+      if (seed) {
+        ++initial;
+        return;
+      }
+      ++births;
+      if (last_birth>=0) ++birth_waits[now-last_birth];
+      last_birth=now;
+      const auto found=recent.find(key);
+      if (found!=recent.end()) {
+        for (std::size_t i=0;i<windows.size();++i)
+          returned[i]+=now-found->second<=windows[i] && horizon-found->second>=windows[i];
+        recent.erase(found);
+      }
+    } else {
+      auto old=live.find(key);
+      check(old!=live.end(),"lifetime break lacks birth");
+      if (old->second.birth>=0) ++intervals[now-old->second.birth][0];
+      else ++initial_breaks;
+      live.erase(old);
+      ++deaths;
+      if (last_death>=0) ++waits[now-last_death];
+      last_death=now;
+      for (std::size_t i=0;i<windows.size();++i) eligible[i]+=horizon-now>=windows[i];
+      recent[key]=now;
+      expiry.push_back({key,now});
+    }
+  }
+
+  void finish(const char* label) {
+    for (const auto& entry : live) {
+      const int birth=entry.second.birth;
+      if (birth>=0) ++intervals[horizon-birth][1];
+      else ++initial_end;
+    }
+    long long exits=0;
+    for (const auto& [t,count] : intervals) {
+      exits+=count[0]+count[1];
+      std::cout << "life," << label << ',' << t << ',' << count[0] << ',' << count[1] << '\n';
+    }
+    check(exits==births && initial==initial_breaks+initial_end,"lifetime accounting differs");
+    for (std::size_t i=0;i<windows.size();++i)
+      std::cout << "return," << label << ',' << windows[i] << ',' << eligible[i] << ',' << returned[i] << '\n';
+    for (auto [t,n] : waits) std::cout << "wait," << label << ",break," << t << ',' << n << '\n';
+    for (auto [t,n] : birth_waits) std::cout << "wait," << label << ",formation," << t << ',' << n << '\n';
+    std::cout << "kinetics," << label << ',' << births << ',' << deaths << ',' << initial << ','
+              << initial_breaks << ',' << initial_end << '\n';
+  }
+};
+
+struct Correlation {
+  double x=0,y=0,xx=0,yy=0,xy=0;
+  long long count=0;
+  void add(double a,double b) {
+    x+=a; y+=b; xx+=a*a; yy+=b*b; xy+=a*b;
+    ++count;
+  }
+  double value() const {
+    if (!count) return divide(0,0);
+    const double vx=xx-x*x/count,vy=yy-y*y/count;
+    return vx>0 && vy>0 ? (xy-x*y/count)/std::sqrt(vx*vy) : divide(0,0);
+  }
+  void write(const char* kind,int lag) const {
+    std::cout << "correlation," << kind << ',' << lag << ',' << count << ',' << value() << '\n';
+  }
+};
+
+struct Overlap {
+  double sum=0;
+  long long count=0;
+  void add(double value) { sum+=value; ++count; }
+  void write(const char* kind,int lag) const {
+    std::cout << "correlation," << kind << ',' << lag << ',' << count << ',' << divide(sum,count) << '\n';
+  }
+};
+
+struct Snapshot {
+  std::vector<int> offsets{0}, edits;
+  std::vector<unsigned char> bonds;
+  struct Neighbor { int id,version; };
+  std::vector<Neighbor> adjacent;
+  Snapshot()=default;
+  Snapshot(const Network& net,const Lifetimes& edges) {
+    for (int a=0;a<net.stars;++a) {
+      int total=0;
+      for (auto [b,m] : net.neighbors[a]) {
+        adjacent.push_back({b,edges.live.at(pair_key(a,b)).version});
+        total+=m;
+      }
+      offsets.push_back(adjacent.size());
+      bonds.push_back(total);
+      edits.push_back(net.state[a].edits);
+    }
+  }
+};
+
+struct NeighborLag {
+  Correlation degree,bonds;
+  Overlap jaccard,retained,continuous_original,unchanged,instant_edge,continuous_edge;
+  void add(const Snapshot& a,const Snapshot& b) {
+    for (std::size_t i=0;i<a.edits.size();++i) {
+      int left=a.offsets[i],right=b.offsets[i],end_a=a.offsets[i+1],end_b=b.offsets[i+1];
+      const int origin=end_a-left,endpoint=end_b-right;
+      degree.add(origin,endpoint);
+      bonds.add(a.bonds[i],b.bonds[i]);
+      int common=0,continuous=0;
+      while (left<end_a && right<end_b) {
+        const auto x=a.adjacent[left],y=b.adjacent[right];
+        if (x.id==y.id) {
+          ++common;
+          continuous+=x.version==y.version;
+        }
+        left+=x.id<=y.id;
+        right+=x.id>=y.id;
+      }
+      if (origin+endpoint) jaccard.add(divide(common,origin+endpoint-common));
+      retained.add(common);
+      if (origin) {
+        continuous_original.add(continuous==origin);
+        unchanged.add(a.edits[i]==b.edits[i]);
+        instant_edge.sum+=common;
+        continuous_edge.sum+=continuous;
+        instant_edge.count+=origin;
+        continuous_edge.count+=origin;
+      }
+    }
+  }
+  void write(int lag) const {
+    degree.write("degree",lag); bonds.write("inter_bonds",lag);
+    jaccard.write("neighbor_jaccard",lag); retained.write("retained_neighbors",lag);
+    continuous_original.write("continuous_original_neighbors",lag);
+    unchanged.write("unchanged_neighbor_set",lag);
+    instant_edge.write("intermittent_edge",lag); continuous_edge.write("continuous_edge",lag);
+  }
+};
+
+struct Structure {
+  std::vector<unsigned char> node;
+  std::vector<Key> edges,bridges;
+  std::vector<int> component;
+  int largest, simple_mu, multi_mu;
+  Structure(const Graph& g,const Topology& t)
+      : component(t.component),largest(t.largest) {
+    int multi=0;
+    node.resize(g.n);
+    std::vector<unsigned char> component_has_core(t.sizes.size());
+    for (int a=0;a<g.n;++a) component_has_core[t.component[a]]|=t.core[a];
+    for (int a=0;a<g.n;++a)
+      node[a]=t.core[a] | (t.articulation[a]<<1) | ((t.component[a]==largest)<<2) |
+              ((!t.core[a] && component_has_core[t.component[a]])<<3);
+    for (std::size_t i=0;i<g.edges.size();++i) {
+      const auto [a,b,m]=g.edges[i];
+      auto key=pair_key(a,b);
+      edges.push_back(key);
+      if (t.bridge[i]) bridges.push_back(key);
+      multi+=m;
+    }
+    simple_mu=int(edges.size())-g.n+int(t.sizes.size());
+    multi_mu=multi-g.n+int(t.sizes.size());
+  }
+};
+
+struct StructuralLag {
+  std::array<Correlation,4> node;
+  Correlation cycle,multi_cycle;
+  Overlap bridge,largest;
+  void add(const Structure& a,const Structure& b) {
+    for (std::size_t i=0;i<a.node.size();++i)
+      for (int k=0;k<4;++k) node[k].add((a.node[i]>>k)&1,(b.node[i]>>k)&1);
+    cycle.add(a.simple_mu,b.simple_mu);
+    multi_cycle.add(a.multi_mu,b.multi_mu);
+    for (auto e : a.bridges)
+      bridge.add(std::binary_search(b.bridges.begin(),b.bridges.end(),e));
+    long long common=0,total=0;
+    for (std::size_t i=0;i<a.node.size();++i) {
+      common+=(a.node[i]&4) && (b.node[i]&4);
+      total+=(a.node[i]&4) || (b.node[i]&4);
+    }
+    largest.add(divide(common,total));
+  }
+  void write(int lag) const {
+    constexpr std::array<const char*,4> names{"core","articulation","largest","dangling_tree"};
+    for (int k=0;k<4;++k) node[k].write(names[k],lag);
+    cycle.write("simple_cycle_rank",lag); multi_cycle.write("multi_cycle_rank",lag);
+    bridge.write("bridge_endpoint_retention",lag); largest.write("largest_jaccard",lag);
+  }
+};
+
+struct Dynamic {
+  static constexpr std::array<int,19> lags{1,2,5,10,20,50,100,200,500,1000,1500,2000,
+                                         3000,4000,5000,6000,7000,8000,9000};
+  Lifetimes bond,edge;
+  long long inter_breaks=0,parallel_breaks=0,connected_add=0,connected_loss=0,return_neighbor=0;
+  std::map<int,long long> neighbor_waits;
+  std::vector<int> last_edit;
+  std::vector<Snapshot> frames;
+  std::vector<Structure> structures;
+  std::array<NeighborLag,lags.size()> local;
+  std::array<StructuralLag,lags.size()> structural;
+  std::array<long long,12> changes{};
+  int stride=10;
+
+  void event(const Network& net,int a,int b,int i,int j,bool make,bool seed,int now) {
+    bond.update(pair_key(a,b),make,seed,now);
+    if (i==j) return;
+    const auto found=net.neighbors[i].find(j);
+    const int multiplicity=found==net.neighbors[i].end() ? 0 : found->second;
+    if (!seed && !make) {
+      ++inter_breaks;
+      parallel_breaks+=multiplicity>1;
+    }
+    if (multiplicity!=(make ? 0 : 1)) return;
+    edge.update(pair_key(i,j),make,seed,now);
+    if (seed) return;
+    if (last_edit.empty()) last_edit.resize(net.stars,-1);
+    for (auto [a,b] : {std::pair{i,j},std::pair{j,i}}) {
+      if (last_edit[a]>=0) ++neighbor_waits[now-last_edit[a]];
+      last_edit[a]=now;
+      if (make) {
+        connected_add+=!net.neighbors[a].empty();
+        return_neighbor+=net.seen[a].count(b);
+      } else {
+        connected_loss+=net.neighbors[a].size()>1;
+      }
+    }
+  }
+
+  void sample(int frame,const Network& net) {
+    Snapshot now(net,edge);
+    for (std::size_t k=0;k<lags.size() && lags[k]<frame;++k)
+      local[k].add(frames[frame-1-lags[k]],now);
+    frames.push_back(std::move(now));
+    if ((frame-1)%stride) return;
+    Graph g(net);
+    Topology t(g);
+    Structure current(g,t);
+    for (std::size_t k=0;k<lags.size() && lags[k]<frame;++k) {
+      if (lags[k]%stride==0)
+        structural[k].add(structures[(frame-1-lags[k])/stride],current);
+    }
+    if (!structures.empty()) {
+      const auto& prior=structures.back();
+      ++changes[0];
+      int intersection=0,united=0;
+      for (int i=0;i<g.n;++i) {
+        intersection+=(prior.node[i]&4) && (current.node[i]&4);
+        united+=(prior.node[i]&4) || (current.node[i]&4);
+        changes[7]+=(prior.node[i]&1)!=(current.node[i]&1);
+      }
+      changes[1]+=intersection==united;
+      changes[2]+=100*intersection>=95*united;
+      changes[8]+=prior.simple_mu!=current.simple_mu;
+      changes[9]+=prior.multi_mu!=current.multi_mu;
+      changes[10]+=prior.edges!=current.edges;
+      for (auto key : prior.edges) {
+        if (std::binary_search(current.edges.begin(),current.edges.end(),key)) continue;
+        ++changes[3];
+        const int a=key>>32,b=unsigned(key);
+        changes[4]+=!std::binary_search(prior.bridges.begin(),prior.bridges.end(),key);
+        changes[5]+=current.component[a]==current.component[b];
+        changes[6]+=prior.component[a]==prior.largest && current.component[a]!=current.component[b];
+        changes[11]+=prior.component[a]==prior.largest;
+      }
+    }
+    structures.push_back(std::move(current));
+  }
+
+  void finish() {
+    bond.finish("bond");
+    edge.finish("edge");
+    for (auto [t,n] : neighbor_waits) std::cout << "wait,neighbor,edit," << t << ',' << n << '\n';
+    std::cout << "turnover," << inter_breaks << ',' << parallel_breaks << ',' << connected_add
+              << ',' << connected_loss << ',' << return_neighbor << '\n';
+    std::cout << "changes";
+    for (auto v : changes) std::cout << ',' << v;
+    std::cout << '\n';
+    for (std::size_t k=0;k<lags.size() && lags[k]<int(frames.size());++k) {
+      local[k].write(lags[k]*100);
+      if (lags[k]%stride==0) structural[k].write(lags[k]*100);
+    }
+  }
+};

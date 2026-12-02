@@ -1,0 +1,389 @@
+"""R7 sparse static topology and event-resolved network rearrangements."""
+import argparse
+import csv
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+REVIEWS = HERE.parent
+REPLAY = REVIEWS/'connectivity_scattering/REDUCE.txt'
+R6 = runpy.run_path(str(REVIEWS/'network_transport/R6.txt'))
+R3, DATA = R6['R3'],R6['DATA']
+need, table, save, digest = (R3[k] for k in ('need','table','save','digest'))
+read_json, atomic_json, batch_manifest, fresh_attempt = (R6[k] for k in
+    ('read_json','atomic_json','batch_manifest','fresh_attempt'))
+OUT = DATA/'analysis/topology/network_topology_v1'
+SMOKE = OUT.with_name(OUT.name+'_smoke')
+METRICS = ('simple_edges','inter_bonds','intrastar_bonds','components','largest','isolated',
+           'simple_cycle_rank','multi_cycle_rank','bridges','articulation','core_nodes','core_edges',
+           'largest_bridges','core_bridges','core_articulation','bonds_in_multiedges','degree_assortativity',
+           'single_bond_bridges','cycle_nodes','largest_core_nodes')
+AUDIT = ('bonds','intra','inter','parallel_excess','cycle_rank','components','largest')
+CHANGES = ('snapshot_intervals','same_largest','jaccard95_largest','disappeared_edges',
+           'prior_nonbridge_disappeared','still_connected_endpoint','largest_split_endpoint',
+           'core_node_changes','simple_rank_changes','multi_rank_changes','changed_edge_set','largest_edge_losses')
+PRODUCTS = { 'static':('snapshots.csv','distributions.csv','blocks.csv'),
+             'dynamic':('survival.csv','correlations.csv','kinetics.csv','waiting.csv') }
+
+
+def build(executable):
+    source = REPLAY.read_text().split('struct Reduction {')[0]
+    hooks = {
+        'using Vec =': '#include <deque>\n#include <limits>\n#include <unordered_set>\n#include <tuple>\n\nusing Vec =',
+        'std::vector<unsigned char> seen;':'std::vector<std::unordered_set<int>> seen;',
+        'seen(std::size_t(n)*n)':'seen(n)',
+        '    auto& encountered=seen[std::size_t(a)*stars+b];':'    const bool old=seen[a].count(b);',
+        's.old+=encountered;':'s.old+=old;',
+        '      encountered=1;':'      seen[a].insert(b);',
+        'std::vector<State> replay(char** argv, int& stars, int& frames) {':
+            '#include "GRAPH.txt"\n#include "DYNAMICS.txt"\n#include "READER.txt"\n\n'
+            'std::vector<State> replay(char** argv, int& stars, int& frames) {',
+        '  Network network(stars);':'  Network network(stars);\n  dynamics.bond.horizon=dynamics.edge.horizon=(end-start)/100;',
+        'bool make,bool seed) {':'bool make,bool seed,int now) {',
+        '    network.update(molecule[a]-1':'    dynamics.event(network,a,b,molecule[a]-1,molecule[b]-1,make,seed,now);\n    network.update(molecule[a]-1',
+        'apply(a,b,true,true);':'apply(a,b,true,true,0);',
+        'apply(event.pair.a,event.pair.b,make,false);':
+            'apply(event.pair.a,event.pair.b,make,false,(event.step-start)/100);',
+        '  states.reserve(std::size_t(frames)*stars);':'',
+        '    states.insert(states.end(),network.state.begin(),network.state.end());':'    dynamics.sample(frame,network);',
+    }
+    for old,new in hooks.items():
+        need(source.count(old)==1,f'validated replay hook changed: {old}')
+        source = source.replace(old,new)
+    generated = executable.with_suffix('.cpp')
+    generated.write_text(source)
+    subprocess.run(['g++','-std=c++17','-O3','-Wall','-Wextra','-Werror','-I',str(HERE),
+                    '-I',str(REVIEWS/'bond_network_rheology'),str(generated),'-o',str(executable)],
+                   check=True)
+
+
+def preflight(smoke):
+    inputs,config = R6['preflight'](smoke)
+    net = DATA/'analysis/topology/association_network_v1'
+    clusters = DATA/'analysis/topology/cluster_distributions_v1'
+    references = {
+        'r3':net/'history.csv', 'r3_clusters':net/'components.csv',
+        'r4':clusters/'history_metrics.csv','r4_clusters':clusters/'history_distributions.csv',
+        'r3_bond':R6['R3_DIR']/'history.csv',
+    }
+    index = {name:{(r['system_id'],r['replica']):r for r in table(path)}
+             for name,path in references.items() if not name.endswith('_clusters')}
+    distributions = {k:{} for k in ('r3_clusters','r4_clusters')}
+    for k in distributions:
+        for r in table(references[k]):
+            distributions[k].setdefault((r['system_id'],r['replica']),{})[r['size']]=r
+    r6root = R6['OUT']
+    seal = read_json(r6root/'results/complete.json')['histories']
+    approved = {j['history_sha256']:j for j in
+                read_json(r6root/'run_manifest.json')['configuration']['inputs']}
+    morphology = {(r['system_id']):r for r in table(DATA/'manifests/systems.csv')}
+    selected = []
+    for row,job in inputs:
+        if not job['associating']:
+            continue
+        key = job['system_id'],job['replica']
+        ident = job['history_sha256']
+        need(approved[ident]==job,'R6 identity differs')
+        result = R6['completed'](R6['history_dir'](r6root,job),job,verify=False)
+        need(result and digest(result[0]/'metrics.json')==seal[ident]['metrics.json'],'R6 metrics differ')
+        metrics = read_json(result[0]/'metrics.json')
+        benchmark = {k:int(metrics[k]) for k in ('creations','breaks','added','lost','detachment',
+                     'multiplicity','walking','full_replacement','additions_connected','losses_connected',
+                     'added_previously_seen')}
+        selected.append((row,dict(job,static_ref={k:float(index['r3'][key][k]) for k in AUDIT},
+                                 r4_largest=float(index['r4'][key]['largest_fraction']),
+                                 r3_clusters={k:int(r['component_count']) for k,r in
+                                              distributions['r3_clusters'][key].items()},
+                                 r4_clusters={k:float(r['star']) for k,r in
+                                              distributions['r4_clusters'][key].items()},
+                                 bond_ref=index['r3_bond'][key],r6=benchmark,
+                                 functionality=int(morphology[key[0]]['functionality']))))
+    need(len(selected)==(1 if smoke else 45),'incorrect history scope')
+    deps = [REPLAY,*sorted(HERE.glob('*.txt'))]
+    config['source_hashes'].update({str(p.relative_to(R6['REPO'])):digest(p) for p in deps})
+    config['reference_hashes'].update({k:digest(path) for k,path in references.items()})
+    config['inputs']=[job for _,job in selected]
+    return selected,config
+
+
+def measure(row,job,attempt,scanner,stage,stride):
+    start_time = time.monotonic()
+    folder = Path(job['original']).parent
+    pins = {}
+    files = ('run.topology',) if stage=='static' else R6['INPUTS']
+    for name in files:
+        R3['pin'](folder/name,job['bindings'][name],pins)
+    state = Path(row['production_initialization'])
+    R3['pin'](state,row['initialization_sha256'],pins)
+    geometry = R3['read_system'](state,2)
+    atoms = {a:geometry['atom_to_star'][a] for a in geometry['stickers']}
+    need(len(atoms)==job['stars']*job['functionality'] and set(atoms.values())==
+         set(range(1,job['stars']+1)),'sticker map differs')
+    pairs = ()
+    if stage=='dynamic':
+        restart = Path(row['e2_parent_prefix']+'.assoc_restart')
+        R3['pin'](restart,row['e2_associations_sha256'],pins)
+        with (folder/'run.events').open() as stream:
+            headers = [next(stream) for _ in range(3)]
+        fields = dict(word.split('=',1) for line in headers for word in line.split() if '=' in word)
+        fields.update(start_step=int(fields['start_step']),dt=float(fields['dt']),
+                      initial_state_seed=int(fields['initial_state_seed']))
+        need(fields['start_step']==int(row['start_step']) and fields['dt']==.01 and
+             fields['Nevery']=='100','chemistry metadata differs')
+        pairs = R3['read_restart'](restart,geometry,fields)
+    with tempfile.TemporaryDirectory(prefix='kg-r7-') as name:
+        work = Path(name)
+        mapping,raw = work/'map',work/'output'
+        with mapping.open('x') as out:
+            print(row['start_step'],row['end_step'],max(atoms),job['stars'],len(atoms),len(pairs),file=out)
+            for atom,mol in sorted(atoms.items()):
+                print(atom,mol,file=out)
+            for a,b in sorted(pairs):
+                print(a,b,file=out)
+        with raw.open('x') as out:
+            subprocess.run([str(scanner),str(mapping),*(str(folder/n) for n in files),stage,str(stride)],
+                           stdout=out,check=True)
+        parser = parse_static if stage=='static' else parse_dynamic
+        with raw.open() as stream:
+            parser(list(csv.reader(stream)),job,attempt,stride)
+    need(all(R3['signature'](p)==sig for p,sig in pins.items()),'original changed during scan')
+    outputs = {n:dict(bytes=(attempt/n).stat().st_size,sha256=digest(attempt/n)) for n in PRODUCTS[stage]}
+    atomic_json(attempt/'complete.json',dict(history=job,outputs=outputs,seconds=time.monotonic()-start_time))
+
+
+def parse_static(records,job,attempt,stride):
+    samples,hist = [],[]
+    audited = False
+    for kind,*v in records:
+        if kind=='S':
+            frame = int(v[0])
+            sample = dict(frame=frame,time=frame*100,**dict(zip(METRICS,map(float,v[1:]))))
+            for key,denom in (
+                ('largest_fraction',job['stars']),('core_fraction',job['stars']),
+                ('articulation_fraction',job['stars']),('noncore_fraction',job['stars']),
+                ('occupied_fraction',job['stars']*job['functionality']),
+                ('core_edge_fraction',sample['simple_edges']),('bridge_fraction',sample['simple_edges']),
+                ('multibond_fraction',sample['inter_bonds'])):
+                numerators = dict(largest_fraction=sample['largest'],core_fraction=sample['core_nodes'],
+                                  articulation_fraction=sample['articulation'],
+                                  noncore_fraction=job['stars']-sample['core_nodes'],
+                                  occupied_fraction=2*(sample['inter_bonds']+sample['intrastar_bonds']),
+                                  core_edge_fraction=sample['core_edges'],bridge_fraction=sample['bridges'],
+                                  multibond_fraction=sample['bonds_in_multiedges'])
+                sample[key] = numerators[key]/denom if denom else math.nan
+            samples.append(sample)
+        elif kind=='H':
+            name,i,j,count = v
+            hist.append(dict(quantity=name,x=int(i),y=int(j),count=int(count)))
+        else:
+            need(kind=='audit' and int(v[0])==10000,'invalid component audit')
+            for k,value in zip(AUDIT,v[1:]):
+                need(math.isclose(int(value)/10000,job['static_ref'][k],abs_tol=1e-10),
+                     f'R3 {k} differs')
+            need(math.isclose(int(v[-1])/(10000*job['stars']),job['r4_largest'],abs_tol=1e-10),
+                 'R4 largest component differs')
+            audited = True
+    clusters = {str(r['x']):r['count'] for r in hist if r['quantity']=='audit_cluster'}
+    need(audited and clusters==job['r3_clusters'] and
+         all(math.isclose(int(k)*n/(10000*job['stars']),job['r4_clusters'][k],abs_tol=1e-10)
+             for k,n in clusters.items()),'R3/R4 component distribution differs')
+    need([r['frame'] for r in samples]==list(range(1,10001,stride)),'static sample grid differs')
+    groups = {}
+    for r in samples:
+        groups.setdefault((r['frame']-1)//1000,[]).append(r)
+    blocks = [dict(block=k+1,frames=len(rows),**{field:finite_mean(r[field] for r in rows)
+              for field in rows[0] if field not in ('frame','time')}) for k,rows in groups.items()]
+    save(attempt/'snapshots.csv',samples)
+    save(attempt/'distributions.csv',hist)
+    save(attempt/'blocks.csv',blocks)
+
+
+def finite_mean(values):
+    data = [v for v in values if math.isfinite(v)]
+    return sum(data)/len(data) if data else None
+
+
+def parse_dynamic(records,job,attempt,stride):
+    life = {'bond':[],'edge':[]}
+    kinetics,waiting,correlations = [],[],[]
+    aggregate = {}
+    for kind,*v in records:
+        if kind=='life':
+            life[v[0]].append(tuple(map(int,v[1:])))
+        elif kind=='correlation':
+            value = float(v[3])
+            correlations.append(dict(observable=v[0],lag=int(v[1]),observations=int(v[2]),
+                                     value=value if math.isfinite(value) else None))
+        elif kind=='return':
+            eligible,returned = map(int,v[2:])
+            need(0<=returned<=eligible,'return accounting differs')
+            aggregate[f'{v[0]}_return_{v[1]}'] = returned/eligible if eligible else None
+            aggregate[f'{v[0]}_eligible_{v[1]}'] = eligible
+        elif kind=='wait':
+            waiting.append(dict(entity=v[0],event=v[1],wait=int(v[2]),count=int(v[3])))
+        elif kind=='events':
+            names = ('creations','breaks','added','lost','detachment','multiplicity')
+            need(dict(zip(names,map(int,v)))=={k:job['r6'][k] for k in names},
+                 'event replay does not match R6')
+            aggregate.update(zip(names,map(int,v)))
+        elif kind=='kinetics':
+            for key,value in zip(('births','deaths','initial','initial_breaks','initial_end'),map(int,v[1:])):
+                aggregate[f'{v[0]}_{key}'] = value
+        elif kind=='turnover':
+            names = ('inter_breaks','parallel_breaks','additions_connected','losses_connected',
+                     'added_previously_seen')
+            aggregate.update(zip(names,map(int,v)))
+            need(all(aggregate[k]==job['r6'][k] for k in names[2:]),'R6 neighbor turnover differs')
+        else:
+            need(kind=='changes','unknown reducer line')
+            aggregate.update(zip(CHANGES,map(int,v)))
+    need(aggregate['inter_breaks']==aggregate['parallel_breaks']+aggregate['edge_deaths'] and
+         2*aggregate['edge_deaths']==aggregate['lost'] and 2*aggregate['edge_births']==aggregate['added'],
+         'edge turnover accounting differs')
+    survival = []
+    for label, rows in life.items():
+        if rows:
+            km,median,tau,_ = R3['survival'](rows)
+            for age,s,risk,deaths,censored in km:
+                survival.append(dict(entity=label,age=age,survival=s,at_risk=risk,
+                                     failures=deaths,censored=censored))
+        else:
+            median=tau=None
+        aggregate[f'{label}_median']=median
+        aggregate[f'{label}_1e']=tau
+    bond = job['bond_ref']
+    need(aggregate['bond_1e']==(int(bond['lifetime_1e']) if bond['lifetime_1e'] else '') and
+         aggregate['bond_initial_breaks']==int(bond['initial_breaks']) and
+         aggregate['bond_initial_end']==int(bond['initial_still_active']),
+         'bond survival differs from R3')
+    aggregate.update(walking=job['r6']['walking'],full_replacement=job['r6']['full_replacement'],
+                     structural_stride_tau=stride*100)
+    for name,numer,den in (
+        ('parallel_break_fraction','parallel_breaks','inter_breaks'),
+        ('same_largest_fraction','same_largest','snapshot_intervals'),
+        ('nearly_same_largest_fraction','jaccard95_largest','snapshot_intervals'),
+        ('changed_edge_set_fraction','changed_edge_set','snapshot_intervals'),
+        ('prior_nonbridge_fraction','prior_nonbridge_disappeared','disappeared_edges'),
+        ('still_connected_fraction','still_connected_endpoint','disappeared_edges'),
+        ('largest_split_fraction','largest_split_endpoint','largest_edge_losses')):
+        aggregate[name] = aggregate[numer]/aggregate[den] if aggregate[den] else None
+    for filename, rows in zip(PRODUCTS['dynamic'],(survival,correlations,[aggregate],waiting)):
+        save(attempt/filename,rows)
+
+
+def completed(parent,job,stage,verify=True):
+    need(parent.resolve()==parent,'redirected history directory')
+    for attempt in sorted(parent.glob('attempt-*'),reverse=True):
+        marker = attempt/'complete.json'
+        if attempt.is_symlink() or marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            record = read_json(marker)
+            if (record['history']==job and set(record['outputs'])==set(PRODUCTS[stage]) and
+                all((attempt/n).is_file() and not (attempt/n).is_symlink() and
+                    (attempt/n).stat().st_size==v['bytes'] and
+                    (not verify or digest(attempt/n)==v['sha256'])
+                    for n,v in record['outputs'].items())):
+                return attempt,record
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+    return None
+
+
+def history_dir(root,job):
+    return root/'histories'/job['system_id']/job['replica']
+
+
+def run_stage(root,stage,inputs,config,stride):
+    root.mkdir(exist_ok=True)
+    stage_root = root/stage
+    need(stage_root.resolve()==stage_root,'redirected stage directory')
+    stage_root.mkdir(exist_ok=True)
+    lock = stage_root/'.run.lock'
+    need(not lock.is_symlink(),'redirected stage lock')
+    with lock.open('a') as guard, tempfile.TemporaryDirectory(prefix='kg-r7-build-') as name:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        batch_manifest(stage_root,dict(config,stage=stage,stride=stride))
+        scanner = Path(name)/'scanner'
+        for i,(row,job) in enumerate(inputs,1):
+            parent = history_dir(stage_root,job)
+            result = completed(parent,job,stage)
+            label = f"{job['system_id']}/{job['replica']}"
+            if result is None:
+                if not scanner.exists():
+                    build(scanner)
+                print(f'{stage} {i}/{len(inputs)} | {label}',flush=True)
+                measure(row,job,fresh_attempt(parent),scanner,stage,stride)
+                result = completed(parent,job,stage)
+                need(result,'history failed authenticated readback')
+                label += f" | {result[1]['seconds']:.1f} s"
+            else:
+                label += ' | authenticated reuse'
+            print(f'{stage} {i}/{len(inputs)} complete | {label}',flush=True)
+
+
+def collect(root,stage,verify):
+    stage_root = root/stage
+    manifest = stage_root/'run_manifest.json'
+    if not manifest.is_file():
+        return [],[]
+    config = read_json(manifest)['configuration']
+    done,missing = [],[]
+    for job in config['inputs']:
+        result = completed(history_dir(stage_root,job),job,stage,verify)
+        if result is None:
+            missing.append(job)
+        else:
+            done.append(result)
+    return done,missing
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for name in ('check','smoke','static','dynamic','summarize','status'):
+        modes.add_argument('--'+name,action='store_true')
+    parser.add_argument('--static-stride',type=int,default=20,help='retain every n-th 100 τ frame')
+    parser.add_argument('--dynamic-stride',type=int,default=10,help='expensive structural snapshots')
+    parser.add_argument('--smoke-output',action='store_true',help='show smoke status')
+    args = parser.parse_args()
+    need(1<=args.static_stride<=1000 and args.dynamic_stride in (1,2,5,10,20,50,100) and
+         (not args.smoke_output or args.status),'invalid stride or smoke mode')
+    root = SMOKE if args.smoke or args.smoke_output else OUT
+    need(root.resolve()==root,'redirected output directory')
+    if args.status:
+        for stage in PRODUCTS:
+            done,missing = collect(root,stage,False)
+            print(f'{stage}: {len(done)}/{len(done)+len(missing)}' if done or missing
+                  else f'{stage}: no manifest')
+        print(f"Summaries: {(root/'summaries/complete.json').is_file()}")
+        return
+    if args.summarize:
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root)
+        return
+    need(shutil.which('g++') and os.access(root.parent,os.W_OK|os.X_OK),'g++ and writable output required')
+    inputs,config = preflight(args.smoke)
+    print(f'{len(inputs)} associating histories | {root}',flush=True)
+    if args.check:
+        with tempfile.TemporaryDirectory(prefix='kg-r7-check-') as name:
+            build(Path(name)/'scanner')
+        print('PASS preflight, C++17 and source hooks')
+        return
+    if args.static or args.smoke:
+        run_stage(root,'static',inputs,config,5 if args.smoke else args.static_stride)
+    if args.dynamic or args.smoke:
+        run_stage(root,'dynamic',inputs,config,args.dynamic_stride)
+    if args.smoke:
+        runpy.run_path(str(HERE/'RESULTS.txt'))['publish'](root)
+
+
+if __name__=='__main__':
+    main()
