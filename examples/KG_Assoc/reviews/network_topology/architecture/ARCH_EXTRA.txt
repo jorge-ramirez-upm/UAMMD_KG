@@ -1,0 +1,45 @@
+// Included with the validated R7 graph reader. Peel k-cores and count wedges.
+void extra(int frame,const Network& net) {
+  const Graph graph(net);
+  std::vector<int> degree(graph.n);
+  for (int a=0;a<graph.n;++a) degree[a]=graph.adj[a].size();
+  int closed=0,wedges=0;
+  double clustering=0;
+  for (int a=0;a<graph.n;++a) {
+    int local=0;
+    for (std::size_t i=0;i<graph.adj[a].size();++i)
+      for (std::size_t j=i+1;j<graph.adj[a].size();++j)
+        local+=net.neighbors[graph.adj[a][i].first].count(graph.adj[a][j].first);
+    const int possible=degree[a]*(degree[a]-1)/2;
+    closed+=local;
+    wedges+=possible;
+    if (possible) clustering+=double(local)/possible;
+  }
+  check(closed%3==0,"triangle accounting differs");
+  std::cout << frame << ',' << clustering/graph.n << ',' << divide(closed,wedges)
+            << ',' << double(closed/3)/graph.n;
+  const int maximum=*std::max_element(degree.begin(),degree.end());
+  std::vector<int> shell(graph.n);
+  for (int k=1;k<=maximum;++k) {
+    std::vector<int> remaining=degree,queue;
+    std::vector<unsigned char> removed(graph.n);
+    for (int a=0;a<graph.n;++a) if (remaining[a]<k) {
+      queue.push_back(a);
+      removed[a]=1;
+    }
+    for (std::size_t q=0;q<queue.size();++q) {
+      for (auto [b,e] : graph.adj[queue[q]]) if (!removed[b] && --remaining[b]<k) {
+        queue.push_back(b);
+        removed[b]=1;
+      }
+    }
+    for (int a=0;a<graph.n;++a) if (!removed[a]) shell[a]=k;
+  }
+  std::array<int,7> counts{};
+  for (int k : shell) {
+    check(k<static_cast<int>(counts.size()),"coreness exceeds architecture valence");
+    ++counts[k];
+  }
+  for (int n : counts) std::cout << ',' << double(n)/graph.n;
+  std::cout << '\n';
+}

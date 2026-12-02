@@ -1,0 +1,118 @@
+DPI = 150
+FORMATS = ('pdf','png')
+FONT_SIZE = 9
+
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(name):
+    with (Path(__file__).resolve().parents[1]/(name+'.csv')).open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def val(row,key):
+    return float(row[key]) if row[key] else np.nan
+
+
+def line(ax,rows,x,y,label=None,band=True):
+    rows = sorted(rows,key=lambda r:int(r[x]))
+    t = [int(r[x]) for r in rows]
+    values = [val(r,y+'_mean') for r in rows]
+    curve, = ax.plot(t,values,'o-',ms=3,label=label)
+    if band:
+        lo,hi = ([val(r,y+'_'+b) for r in rows] for b in ('lo95','hi95'))
+        ax.fill_between(t,lo,hi,color=curve.get_color(),alpha=.12)
+
+
+def label(s):
+    f,n = s.split('_')[:2]
+    return f'f={int(f[1:])}, N={int(n[1:])}'
+
+
+def panel(ax,rows,systems,selector,quantity,x,y):
+    for system in systems:
+        line(ax,[r for r in rows if r['system']==system and r[selector]==quantity],
+             x,y,label(system))
+    ax.set_title(quantity.replace('_',' '))
+    ax.legend(fontsize=7)
+
+
+def bars(ax,source,systems,fields,log=False):
+    xx = np.arange(len(systems))
+    for k in fields:
+        vals,errors = ([val(source[s],k+'_'+metric) for s in systems] for metric in ('mean','sd'))
+        ax.errorbar(xx,vals,yerr=errors if np.isfinite(errors).any() else None,
+                    marker='o',label=k.replace('_',' '))
+    ax.set_xticks(xx,labels=[label(s) for s in systems])
+    ax.legend(fontsize=7)
+    if log:
+        ax.set_yscale('log')
+
+
+def main():
+    plt.rcParams.update({'font.size':FONT_SIZE})
+    sets = tuple(SERIES.values())
+    if KIND.startswith('degree_'):
+        fig,ax = plt.subplots(figsize=(6,4),layout='constrained')
+        systems = SERIES[KIND.removeprefix('degree_')]
+        panel(ax,read('distributions'),systems,'quantity','degree','x','probability')
+        ax.set(xlabel='Distinct neighbors per star',ylabel='Probability')
+    elif KIND in ('bond_structure','persistence'):
+        fig,axes = plt.subplots(2,2,figsize=(10,6.6),layout='constrained')
+        if KIND=='bond_structure':
+            rows = read('distributions')
+            quantities = ('pair_multiplicity','intrastar_bonds')
+            condition,x,y = 'quantity','x','probability'
+        else:
+            rows = read('correlations')
+            quantities = ('continuous_original_neighbors','core')
+            condition,x,y = 'observable','lag','value'
+        for i,systems in enumerate(sets):
+            for j,q in enumerate(quantities):
+                ax = axes[j,i]
+                panel(ax,rows,systems,condition,q,x,y)
+                if KIND=='persistence':
+                    ax.set(xscale='log',xlabel='Lag (τ)')
+                else:
+                    ax.set_ylabel('Probability')
+    elif KIND=='higher_core_clustering':
+        data = {r['system']:r for r in read('system_extra')}
+        fig,axes = plt.subplots(2,2,figsize=(9,6.8),layout='constrained')
+        for i,systems in enumerate(sets):
+            chosen = [s for s in systems if s in data]
+            bars(axes[0,i],data,chosen,('clustering','transitivity','triangles_per_star'))
+            bars(axes[1,i],data,chosen,('coreness_2','coreness_3','coreness_4','coreness_5','coreness_6'))
+    elif KIND=='redundancy':
+        data = {r['system']:r for r in read('comparison')}
+        fig,axes = plt.subplots(3,2,figsize=(9,9),layout='constrained')
+        for i,systems in enumerate(sets):
+            bars(axes[0,i],data,systems,('largest_fraction','core_fraction','cycle_star_fraction'))
+            bars(axes[1,i],data,systems,('bridge_fraction','articulation_fraction'))
+            bars(axes[2,i],data,systems,('simple_rank_per_star','multi_rank_per_star','parallel_excess_per_star'))
+    else:
+        data = {r['system']:r for r in read('comparison')}
+        fig,axes = plt.subplots(2,2,figsize=(9,6.8),layout='constrained')
+        for i,systems in enumerate(sets):
+            for j,(x,y) in enumerate((('simple_rank_per_star','viscosity'),('core_fraction','diffusion'))):
+                ax = axes[j,i]
+                for s in systems:
+                    r = data[s]
+                    value = val(r,y)
+                    limits = [val(r,y+'_'+b) for b in ('lo','hi')]
+                    ax.plot(val(r,x+'_mean'),value,'o',label=label(s))
+                    xx = val(r,x+'_mean')
+                    ax.vlines(xx,min(limits),max(limits),alpha=.55)
+                ax.set(xlabel=x.replace('_',' '),ylabel=y,yscale='log')
+                ax.legend(fontsize=7)
+    for ext in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if ext=='pdf' else {'Software':'R7c'}
+        fig.savefig(Path(__file__).with_suffix('.'+ext),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()

@@ -1,0 +1,50 @@
+"""R7c controlled-inventory, sparse graph and portable figure checks."""
+import math
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parents[1]
+A = runpy.run_path(str(HERE/'ARCH.txt'))
+
+with tempfile.TemporaryDirectory() as name:
+    work = Path(name)
+    if sys.argv[1:]==['--figures']:
+        with ZipFile(A['OUT']/'clustering/r7c_architecture_review.zip') as archive:
+            assert archive.testzip() is None
+            archive.extractall(work)
+        scripts = sorted(work.glob('figures/*.py'))+sorted(work.glob('clustering/figures/*.py'))
+        assert len(scripts)==7
+        for script in scripts:
+            subprocess.run([sys.executable,str(script)],cwd=script.parent,check=True)
+            for ext in ('.pdf','.png'):
+                other = A['OUT']/script.relative_to(work).with_suffix(ext)
+                assert A['digest'](other)==A['digest'](script.with_suffix(ext))
+        print('PASS seven byte-identical figure sets from portable archives')
+    else:
+        data,jobs,rows,_,stride = A['inputs']()
+        assert len(jobs)==15 and len(data['static_histories'])==15 and stride>0
+        assert set(A['SERIES']['functionality']) & set(A['SERIES']['arm_length']) == {
+            A['SERIES']['functionality'][1]}
+        scan = work/'scanner'
+        A['build_scanner'](scan)
+        mapping,top = work/'map',work/'topology'
+        # Triangle plus a leaf and an isolate. A parallel bond and an
+        # intrastar association leave the simple graph unchanged.
+        stars = [1,1,1,2,2,2,3,3,3,4,5,5]
+        pairs = [(1,4),(2,7),(3,6),(5,8),(9,10),(11,12)]
+        mapping.write_text('0 30000 12 5 12 0\n'+
+                           ''.join(f'{a} {s}\n' for a,s in enumerate(stars,1)))
+        top.write_text(''.join(f'FRAME {t*100} {t} 6\n'+
+                    ''.join(f'{a} {b} {stars[a-1]} {stars[b-1]}\n' for a,b in pairs)
+                    for t in (100,200,300)))
+        output = subprocess.check_output([scan,mapping,top,'static','2'],text=True)
+        measured = [list(map(float,row.split(','))) for row in output.splitlines()]
+        assert [r[0] for r in measured]==[1,3]
+        for _,*v in measured:
+            for got,wanted in zip(v,(7/15,.6,.2,.2,.2,.6,0,0,0,0)):
+                assert math.isclose(got,wanted,abs_tol=1e-12)
+        print('PASS matched architecture scope, clustering, parallel/intrastar exclusion and k-shells')

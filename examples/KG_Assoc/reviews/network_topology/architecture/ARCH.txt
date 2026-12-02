@@ -1,0 +1,438 @@
+"""Controlled architecture contrasts from completed R7 plus a narrow optional scan."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from types import FunctionType, SimpleNamespace
+from zipfile import ZipFile, ZIP_DEFLATED
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE.parent/'R7.txt'))
+S = runpy.run_path(str(HERE.parent/'RESULTS.txt'))
+need, table, save, digest = (R[k] for k in ('need','table','save','digest'))
+DATA = R['DATA']
+SOURCE = R['OUT']/'summaries'
+OUT = R['OUT']/'architecture'
+CENTRAL = 'RP080_EE08_EA04'
+SERIES = {'functionality':tuple(f'F{f:02d}_N010_{CENTRAL}' for f in (3,4,6)),
+          'arm_length':tuple(f'F04_N{n:03d}_{CENTRAL}' for n in (10,20,40))}
+SYSTEMS = set().union(*SERIES.values())
+METRICS = ('retained_frames','largest_fraction','core_fraction','bridge_fraction',
+           'articulation_fraction','occupied_fraction','multibond_fraction','degree_assortativity')
+DIST = ('degree','inter_bonds','pair_multiplicity','intrastar_bonds','unused_stickers','core_degree',
+        'dangling_depth','dangling_size','coreless_tree_size','largest_degree','articulation_degree',
+        'components','finite_components','bridge_connected_size','biconnected_block',
+        'bridge_by_multiplicity','multiplicity_given_degree','simple_cycle_rank','multi_cycle_rank')
+EXTRA = ('clustering','transitivity','triangles_per_star',*(f'coreness_{k}' for k in range(7)))
+
+
+def inputs():
+    seal = R['read_json'](SOURCE/'complete.json')
+    names = ('static_histories','kinetic_histories','temporal_blocks','history_distributions',
+             'history_correlations','persistence_histories')
+    values = {}
+    evidence = {}
+    for name in names:
+        path = SOURCE/(name+'.csv')
+        sha = digest(path)
+        need(sha==seal['files'][path.name],f'R7 seal mismatch: {path.name}')
+        values[name]=[r for r in table(path) if r['system'] in SYSTEMS]
+        evidence[str(path.relative_to(DATA))]=sha
+    manifest = R['read_json'](R['OUT']/'static/run_manifest.json')['configuration']
+    jobs = {(j['system_id'],j['replica']):j for j in manifest['inputs'] if j['system_id'] in SYSTEMS}
+    need(len(jobs)==15 and all(j['history_sha256'] in seal['histories']['static'] and
+                              j['history_sha256'] in seal['histories']['dynamic'] for j in jobs.values()),
+         'expected fifteen sealed history pairs')
+    rows = {key(r):r for r in table(DATA/'manifests/trajectories.csv') if r['system_id'] in SYSTEMS}
+    need(set(rows)==set(jobs),'production inventory mismatch')
+    return values, jobs, rows, evidence, manifest['stride']
+
+
+def key(r):
+    return r.get('system',r.get('system_id')),r['replica']
+
+
+def geometry(row, job):
+    path = Path(row['production_initialization'])
+    pins = {}
+    R['R3']['pin'](path,row['initialization_sha256'],pins)
+    state = R['R3']['read_system'](path,2)
+    limits = {}
+    with path.open() as stream:
+        for line in stream:
+            fields = line.split()
+            if len(fields)==2 and fields[1]=='atoms':
+                beads = int(fields[0])
+            if len(fields)==4 and fields[2] in ('xlo','ylo','zlo'):
+                limits[fields[2][0]] = float(fields[1])-float(fields[0])
+            if fields and fields[0]=='Masses':
+                break
+    stars = len(state['stars'])
+    polymer = len(state['atom_to_star'])
+    stickers = len(state['stickers'])
+    volume = math.prod(limits.values())
+    need(stars==job['stars'] and len(limits)==3 and stickers==stars*job['functionality'] and
+         beads>=polymer and R['R3']['signature'](path)==pins[path],'geometry differs')
+    return dict(stars=stars,beads=beads,polymer_beads=polymer,stickers=stickers,
+                box_x=limits['x'],box_y=limits['y'],box_z=limits['z'],
+                star_density=stars/volume,sticker_density=stickers/volume),state
+
+
+def normalized(r,g):
+    v=lambda k:float(r[k])
+    n,sites=g['stars'],g['stickers']
+    bonds=v('inter_bonds')+v('intrastar_bonds')
+    return dict(**{k:float(r[k]) if r[k] not in ('',None) else None for k in METRICS[1:]},
+                edges_per_star=v('simple_edges')/n,degree=2*v('simple_edges')/n,
+                degree_per_site=2*v('simple_edges')/sites,inter_bonds_per_site=v('inter_bonds')/sites,
+                inter_sticker_fraction=2*v('inter_bonds')/sites,
+                intrastar_bond_fraction=v('intrastar_bonds')/bonds if bonds else None,
+                intrastar_bonds_per_star=v('intrastar_bonds')/n,
+                simple_rank_per_star=v('simple_cycle_rank')/n,multi_rank_per_star=v('multi_cycle_rank')/n,
+                parallel_excess_per_star=(v('multi_cycle_rank')-v('simple_cycle_rank'))/n,
+                cycle_star_fraction=v('cycle_nodes')/n)
+
+
+def number(value):
+    return float(value) if value not in (None,'') else ''
+
+
+def derived(data,jobs,rows,evidence):
+    geom,history,blocks,comparisons = {},[],[],[]
+    for k,j in jobs.items():
+        fields,_ = geometry(rows[k],j)
+        geom[k]=fields
+    paths = {
+        'eta':DATA/'analysis/rheology/green_kubo_v1/viscosity.csv',
+        'D':DATA/'analysis/dynamics/com_transport_v1/system_metrics.csv',
+        'partner':DATA/'analysis/dynamics/partner_persistence_v1/history.csv',
+        'stress':DATA/'analysis/dynamics/bond_kinetics_v1/comparison.csv',
+    }
+    evidence.update({str(p.relative_to(DATA)):digest(p) for p in paths.values()})
+    bysystem = {name:{r['system_id']:r for r in table(paths[name]) if r['system_id'] in SYSTEMS}
+                for name in ('eta','D','stress')}
+    partners = {key(r):r for r in table(paths['partner']) if r['system_id'] in SYSTEMS}
+    dynamics = {key(r):r for r in data['kinetic_histories']}
+    pers = {(key(r),r['observable']):r for r in data['persistence_histories']}
+    geometry_rows = []
+    for r in data['static_histories']:
+        k = key(r)
+        system,rep = k
+        job,g = jobs[k],geom[k]
+        f = job['functionality']
+        arm = (g['polymer_beads']//g['stars']-1)//f
+        need(g['polymer_beads']==g['stars']*(1+f*arm),'polymer counting differs')
+        geometry_rows.append(dict(system=system,replica=rep,functionality=f,arm_length=arm,**g,
+                                  qualification=rows[k]['scientific_qualification']))
+        dt = (int(rows[k]['end_step'])-int(rows[k]['start_step']))*float(rows[k]['timestep'])
+        kin = dynamics[k]
+        obs = ('core','degree','continuous_original_neighbors','unchanged_neighbor_set',
+               'intermittent_edge','bridge_endpoint_retention')
+        record = dict(system=system,replica=rep,**normalized(r,g),
+                      bond_1e=number(kin['bond_1e']),edge_1e=number(kin['edge_1e']),
+                      partner_1e=number(partners[k]['renormalized_1e']),
+                      walk_rate=float(kin['walking'])/(dt*g['stars']),
+                      detach_rate=float(kin['detachment'])/(dt*g['stars']),
+                      edge_loss_rate=float(kin['edge_deaths'])/(dt*g['stars']),
+                      parallel_break_fraction=number(kin['parallel_break_fraction']),
+                      **{o+'_time':number(pers[k,o]['time']) for o in obs},
+                      **{o+'_status':pers[k,o]['status'] for o in obs},
+                      viscosity_history=number(bysystem['eta'][system][rep]),
+                      diffusion_history=number(bysystem['D'][system]['D_'+rep]))
+        history.append(record)
+    for r in data['temporal_blocks']:
+        blocks.append(dict(system=r['system'],replica=r['replica'],block=int(r['block']),
+                           frames=int(r['frames']),**normalized(r,geom[key(r)])))
+    fields = [k for k in history[0] if k not in ('system','replica') and not k.endswith('_status')]
+    summaries = S['summarize'](history,('system',),fields)
+    for r in summaries:
+        sid = r['system']
+        eta,D,stress = (bysystem[k][sid] for k in ('eta','D','stress'))
+        comparisons.append(dict(r,viscosity=number(eta['eta']),viscosity_lo=number(eta['ci_low']),
+                                viscosity_hi=number(eta['ci_high']),viscosity_reliability=eta['reliability'],
+                                viscosity_method=eta['method'],diffusion=number(D['D_mean']),
+                                diffusion_lo=number(D['D_ci_low']),diffusion_hi=number(D['D_ci_high']),
+                                stress_time=number(stress['stress_crossing'])))
+    distributions = [r for r in data['history_distributions'] if r['quantity'] in DIST]
+    correlations = data['history_correlations']
+    return dict(geometry=geometry_rows,history=history,blocks=blocks,comparison=comparisons,
+                history_distributions=distributions,persistence_histories=data['persistence_histories'],
+                distributions=S['summarize'](distributions,('system','quantity','x','y'),
+                                             ('probability','star_weight')),
+                history_correlations=correlations,
+                correlations=S['summarize'](correlations,('system','observable','lag'),
+                                           ('value','observations')))
+
+
+def fmt(x,digits=3):
+    return '—' if x in (None,'') else f'{float(x):.{digits}g}'
+
+
+def report(path,data):
+    q = {r['system']:r for r in data['comparison']}
+    g = {r['system']:r for r in data['geometry']}
+    for r in data['geometry']:
+        need(all(r[k]==g[r['system']][k] for k in ('stars','beads','stickers','box_x','box_y','box_z')),
+             'replica box or particle count differs')
+    lines = ['# R7c architecture comparison','',
+             'The contrasts hold Ee=8, Ea=4 and polymer bead density 0.80 fixed. '
+             'Functionality varies at N=10. Arm length varies at f=4. '
+             'The f=4, N=10 baseline is shared, so the two series cover five systems '
+             'and 15 independent production histories. The design has no f × N interaction contrast.',
+             '', '## Geometry and number density','',
+             '| f | N | Stars | Total beads | Polymer beads | Stickers | Box side lengths (σ) | Stars/σ³ | Stickers/σ³ |',
+             '|---:|---:|---:|---:|---:|---:|---|---:|---:|']
+    for sid,r in sorted(g.items()):
+        box = ' × '.join(fmt(r['box_'+a],7) for a in 'xyz')
+        v = (r['functionality'],r['arm_length'],r['stars'],r['beads'],r['polymer_beads'],r['stickers'],
+             box,fmt(r['star_density'],4),fmt(r['sticker_density'],4))
+        lines.append('| '+' | '.join(map(str,v))+' |')
+    lines += ['', 'Box lengths come from the accepted production initialization headers at their recorded precision. '
+              'Total beads include solvent. Longer arms reduce star and sticker number densities at matched polymer bead density. '
+              'At fixed arm length, changing functionality also changes star number density.',
+              '', '## Normalized topology','',
+              '| f | N | Neighbors/star | Neighbors/sticker | Intrastar bond share | Largest component | 2-core | Bridge fraction | Articulation fraction | Simple cycle rank/star |',
+              '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    fields = ('degree','degree_per_site','intrastar_bond_fraction','largest_fraction','core_fraction',
+              'bridge_fraction','articulation_fraction','simple_rank_per_star')
+    for sid,r in sorted(q.items()):
+        columns = [str(g[sid][k]) for k in ('functionality','arm_length')]
+        columns += [fmt(r[k+'_mean'],4) for k in fields]
+        lines.append('| '+' | '.join(columns)+' |')
+    lines += ['', '## Rearrangement, rheology and transport','',
+              '| f | N | Bond 1/e (τ) | Partner 1/e (τ) | Edge 1/e (τ) | All original neighbors continuous 1/e (τ) | Exchanges/(star τ) | Viscosity | D (σ²/τ) |',
+              '|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    for sid,r in sorted(q.items()):
+        columns = [str(g[sid][k]) for k in ('functionality','arm_length')]
+        columns += [fmt(r[k]) for k in ('bond_1e_mean','partner_1e_mean','edge_1e_mean',
+                    'continuous_original_neighbors_time_mean','walk_rate_mean','viscosity','diffusion')]
+        lines.append('| '+' | '.join(columns)+' |')
+    lines += ['', '## History-level checks','',
+              'The table compares the endpoint change in each controlled series with '
+              'the largest between-history standard deviation and the largest absolute '
+              'late-minus-early difference among its histories. These are descriptive scales. '
+              'Late and early use five consecutive R7 blocks each.',
+              '', '| Series | Quantity | Endpoint change | Max history SD | Max half-run shift |',
+              '|---|---|---:|---:|---:|']
+    blocks = {}
+    for r in data['blocks']:
+        blocks.setdefault(key(r),[]).append(r)
+    for label,systems in SERIES.items():
+        for field in ('degree_per_site','intrastar_bond_fraction','core_fraction','bridge_fraction',
+                      'simple_rank_per_star'):
+            values = [q[s][field+'_mean'] for s in systems]
+            sd = max(q[s][field+'_sd'] for s in systems)
+            shifts = []
+            for (s,_),rows in blocks.items():
+                if s in systems:
+                    means = [S['mean'](r[field] for r in rows if (r['block']<=5)==early)
+                             for early in (True,False)]
+                    shifts.append(abs(means[1]-means[0]))
+            lines.append(f'| {label} | {field} | {fmt(values[-1]-values[0])} | {fmt(sd)} | '
+                         f'{fmt(max(shifts))} |')
+    f3,f4,f6 = [q[s] for s in SERIES['functionality']]
+    n10,n20,n40 = [q[s] for s in SERIES['arm_length']]
+    lines += ['', '## Interpretation','',
+              f"Across f=3 to 6, distinct neighbors per sticker change from "
+              f"{fmt(f3['degree_per_site_mean'])} to {fmt(f6['degree_per_site_mean'])}, while "
+              f"simple cycle rank per star changes from {fmt(f3['simple_rank_per_star_mean'])} "
+              f"to {fmt(f6['simple_rank_per_star_mean'])}. The bridge fraction falls from "
+              f"{fmt(f3['bridge_fraction_mean'])} to {fmt(f6['bridge_fraction_mean'])}. "
+              "Greater cycle redundancy and fewer bridges indicate a structural change beyond "
+              "the rise in raw degree. Site-normalized degree shows how much of that raw rise "
+              "comes with adding stickers. Continuous edge survival changes much less than "
+              "connectivity or the observed rate of exchanges.",
+              f"Across N=10 to 40, viscosity rises by about "
+              f"{fmt(n40['viscosity']/n10['viscosity'])}× and diffusion falls by about "
+              f"{fmt(n10['diffusion']/n40['diffusion'])}×. The 2-core fraction drops from "
+              f"{fmt(n10['core_fraction_mean'],4)} to {fmt(n40['core_fraction_mean'],4)} and "
+              f"the occupied sticker fraction drops from {fmt(n10['occupied_fraction_mean'],4)} "
+              f"to {fmt(n40['occupied_fraction_mean'],4)}. Continuous edge lifetime changes little. "
+              "These contrasts allow roles for chain relaxation, molecular friction and changed "
+              "star/sticker densities alongside topology. Three architectures per series support "
+              "descriptive comparisons only.",
+              '', 'The N=40 initialization has documented early swelling, limited effective sampling, '
+              'and possible slower collective and conformational modes. Its full conformational '
+              'and peripheral topology stationarity remains unproven. Agreement among chronological '
+              'blocks does not resolve these qualifications. The geometry CSV retains the original '
+              'qualifications verbatim by history. Snapshots and blocks are correlated. '
+              'Each uncertainty estimate uses independent histories.',
+              '', 'R7 provides full degree, multiplicity, core-degree and dangling distributions. '
+              'Local clustering, triangle density and k-shell fractions above the 2-core '
+              'require the separate targeted snapshot scan.']
+    path.write_text('\n'.join(lines)+'\n')
+
+
+def figures(target,plans):
+    folder = target/'figures'
+    folder.mkdir()
+    template = (HERE/'ARCH_PLOT.txt').read_text()
+    for name in plans:
+        script = folder/(name+'.py')
+        script.write_text('"""Regenerate this R7c figure from the parent CSV tables."""\n'
+                          f'KIND={name!r}\nSERIES={SERIES!r}\n'+template)
+        subprocess.run([sys.executable,str(script)],cwd=folder,check=True)
+    with ZipFile(target/'r7c_figures.zip','x',ZIP_DEFLATED) as archive:
+        for path in [target/'report.md',*sorted(target.glob('*.csv')),*sorted(folder.iterdir())]:
+            archive.write(path,path.relative_to(target))
+
+
+def build_scanner(executable):
+    # Reuse R7's validated static reader and skip pair decoding outside the retained grid.
+    def compile_source(args, **kwargs):
+        src = executable.with_suffix('.cpp')
+        private = executable.parent/'reader.txt'
+        reader = (HERE.parent/'READER.txt').read_text()
+        hooks = {
+            '    Network net(stars);':
+                '    if ((frame-1)%stride) {\n'
+                '      for (int k=0;k<pairs;++k) check(stream.next(),"truncated skipped frame");\n'
+                '      continue;\n    }\n    Network net(stars);',
+            '    statics.sample(frame,net,intra,valence,stride,true);':'    extra(frame,net);',
+            '  statics.finish();':'',
+        }
+        for old,new in hooks.items():
+            need(reader.count(old)==1,f'R7 reader hook changed: {old}')
+            reader = reader.replace(old,new)
+        private.write_text(reader)
+        text = src.read_text()
+        hook = '#include "READER.txt"'
+        need(text.count(hook)==1,'R7 source include changed')
+        src.write_text(text.replace(hook,'#include "ARCH_EXTRA.txt"\n#include "reader.txt"'))
+        return subprocess.run([*args,'-I',str(HERE)],**kwargs)
+    build = R['build']
+    FunctionType(build.__code__,dict(build.__globals__,subprocess=SimpleNamespace(run=compile_source)))(executable)
+
+
+def extra(target,jobs,rows,stride,smoke):
+    root = R['OUT']/'static'
+    chosen = [k for k in sorted(jobs) if not smoke or k==(SERIES['arm_length'][0],'r001')]
+    samples = []
+    with tempfile.TemporaryDirectory(prefix='kg-r7c-') as name:
+        work = Path(name)
+        scanner,mapping = work/'scanner',work/'map'
+        build_scanner(scanner)
+        for k in chosen:
+            row,job = rows[k],jobs[k]
+            _,state = geometry(row,job)
+            atoms = state['stickers']
+            with mapping.open('w') as stream:
+                print(row['start_step'],row['end_step'],max(atoms),job['stars'],len(atoms),0,file=stream)
+                for atom in sorted(atoms):
+                    print(atom,state['atom_to_star'][atom],file=stream)
+            source = Path(job['original']).parent/'run.topology'
+            pins = {}
+            R['R3']['pin'](source,job['bindings']['run.topology'],pins)
+            print(f'Clustering/core scan | {k[0]}/{k[1]}',flush=True)
+            out = subprocess.check_output([scanner,mapping,source,'static',str(stride)],text=True)
+            need(R['R3']['signature'](source)==pins[source],'topology changed during scan')
+            accepted = R['completed'](R['history_dir'](root,job),job,'static')
+            need(accepted and accepted[1]['outputs']==R['read_json'](SOURCE/'complete.json')
+                 ['histories']['static'][job['history_sha256']],'R7 static receipt differs')
+            baseline = {int(r['frame']):float(r['core_fraction'])
+                        for r in table(accepted[0]/'snapshots.csv')}
+            selected = []
+            for frame,*values in csv.reader(out.splitlines()):
+                frame = int(frame)
+                row = dict(zip(EXTRA,map(float,values)))
+                need(math.isclose(sum(row[f'coreness_{i}'] for i in range(7)),1.,abs_tol=1e-12) and
+                     math.isclose(sum(row[f'coreness_{i}'] for i in range(2,7)),baseline[frame],
+                                  abs_tol=1e-12),'higher-core result disagrees with sealed R7')
+                selected.append(dict(system=k[0],replica=k[1],frame=frame,**row))
+            need([r['frame'] for r in selected]==sorted(baseline),'snapshot grid differs')
+            samples.extend(selected)
+    per_history = [dict(system=s,replica=r,**{f:S['mean'](x[f] for x in samples if key(x)==(s,r))
+                                         for f in EXTRA}) for s,r in chosen]
+    summary = S['summarize'](per_history,('system',),EXTRA)
+    blocks = []
+    for system,replica in chosen:
+        for index in range(10):
+            block = [r for r in samples if key(r)==(system,replica) and
+                     (r['frame']-1)//1000==index]
+            if block:
+                blocks.append(dict(system=system,replica=replica,block=index+1,frames=len(block),
+                                   **{f:S['mean'](r[f] for r in block) for f in EXTRA}))
+    save(target/'blocks_extra.csv',blocks)
+    save(target/'snapshot_extra.csv',samples)
+    save(target/'history_extra.csv',per_history)
+    save(target/'system_extra.csv',summary)
+    report = ['# R7c clustering and higher cores','',
+              'The scan uses the same frames as R7 static topology. Coreness is the highest k '
+              'for which a star belongs to the k-core. The mean local clustering uses zero for '
+              'degree below two. Transitivity is closed wedges divided by all wedges. '
+              'Triangles are simple graph triangles and are counted once.',
+              '', '| System | Local clustering | Transitivity | Triangles/star | Fraction in ≥3 core |',
+              '|---|---:|---:|---:|---:|']
+    for r in summary:
+        values = [r[k+'_mean'] for k in EXTRA[:3]]
+        values.append(sum(r[f'coreness_{i}_mean'] for i in range(3,7)))
+        report.append('| '+' | '.join((r['system'],*map(fmt,values)))+' |')
+    if not smoke:
+        values = {r['system']:r for r in summary}
+        f3,f4,f6 = [values[s] for s in SERIES['functionality']]
+        n10,n20,n40 = [values[s] for s in SERIES['arm_length']]
+        def core3(row):
+            return sum(row[f'coreness_{i}_mean'] for i in range(3,7))
+        report += ['', '## Controlled-series contrasts', '',
+                   'Functionality f=3,4,6 gives mean local clustering of '
+                   + ', '.join(fmt(r['clustering_mean']) for r in (f3,f4,f6))
+                   + ' and fractions with coreness ≥3 of '
+                   + ', '.join(fmt(core3(r)) for r in (f3,f4,f6)) + '.',
+                   'Arm lengths N=10,20,40 give mean local clustering of '
+                   + ', '.join(fmt(r['clustering_mean']) for r in (n10,n20,n40))
+                   + ' and fractions with coreness ≥3 of '
+                   + ', '.join(fmt(core3(r)) for r in (n10,n20,n40)) + '.',
+                   '', 'Compare these differences against the three history means and '
+                   'the ten temporal blocks. The N=40 slow-mode qualification '
+                   'applies to local clustering and higher cores as well. Graph '
+                   'coreness does not establish mechanical load bearing.']
+    (target/'report.md').write_text('\n'.join(report)+'\n')
+    figures(target,('higher_core_clustering',))
+    if not smoke:
+        with ZipFile(target/'r7c_architecture_review.zip','x',ZIP_DEFLATED) as archive:
+            for folder,prefix in ((OUT,''),(target,'clustering/')):
+                for path in [folder/'report.md',*sorted(folder.glob('*.csv')),
+                             *sorted((folder/'figures').iterdir())]:
+                    archive.write(path,prefix+str(path.relative_to(folder)))
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--extra',action='store_true',help='scan only clustering and higher cores')
+    mode.add_argument('--smoke',action='store_true',help='validate the scanner on one baseline history')
+    args = parser.parse_args()
+    data,jobs,rows,evidence,stride = inputs()
+    target = (OUT/'clustering' if args.extra else OUT.with_name('architecture_smoke') if args.smoke
+              else OUT)
+    need(not target.exists() and target.resolve()==target,'output already exists or is redirected')
+    need(not args.extra or OUT.is_dir(),'build the reused-data architecture report first')
+    with tempfile.TemporaryDirectory(prefix='.architecture-',dir=target.parent) as name:
+        pending = Path(name)/'results'
+        pending.mkdir()
+        if args.extra or args.smoke:
+            extra(pending,jobs,rows,stride,args.smoke)
+        else:
+            result = derived(data,jobs,rows,evidence)
+            for name,records in result.items():
+                save(pending/(name+'.csv'),records)
+            report(pending/'report.md',result)
+            figures(pending,('degree_functionality','degree_arm_length','bond_structure','redundancy',
+                             'persistence','topology_transport'))
+        (pending/'provenance.json').write_text(json.dumps(dict(
+            source_sha256={p.name:digest(p) for p in sorted(HERE.glob('*.txt'))},
+            inputs=evidence,extra=args.extra or args.smoke,smoke=args.smoke,static_stride=stride,
+            history_sha256=[j['history_sha256'] for j in jobs.values()]),indent=2)+'\n')
+        os.rename(pending,target)
+    print(f'PASS {target}')
+
+
+if __name__=='__main__':
+    main()
