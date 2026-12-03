@@ -1,0 +1,445 @@
+"""Unattended R8b.2 launcher. The only optional argument is --check."""
+import argparse
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import traceback
+from types import SimpleNamespace
+
+import matplotlib
+import numpy as np
+import scipy
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE/'ANALYSIS.txt'))
+C = A['C']
+root, production, version = C['ROOT'], C['PRODUCTION'], A['ANALYSIS']/'v1'
+settings, policy = C['SETTINGS'], C['SETTINGS']['launcher']
+read, write, digest, need = (C[key] for key in ('read','write','digest','need'))
+native_stages = {'generate':'Bulk','equilibrate':C['E1'],'extend':C['GJ'],'measure':C['GJ']}
+patterns = {'generate':'generation/attempt-*','equilibrate':'equilibration/attempt-*',
+            'extend':'equilibration/segment-*/attempt-*','measure':'measurement/segment-*/attempt-*'}
+terminal = sys.stdout
+
+
+def say(message):
+    print(f'{datetime.now().astimezone():%F %T %z}  {message}',file=terminal,flush=True)
+
+
+def receipts():
+    tree = C['source_tree']()
+    return {digest(marker): marker.parent for marker in C['BUILD'].glob('attempt-*/complete.json')
+            if read(marker)['source_tree']==tree}
+
+
+def authenticate(base, path, case, builds, verified):
+    if path in verified:
+        return verified[path]
+    marker = path/'complete.json'
+    rec = read(marker)
+    stage = rec['stage']
+    _, _, state = C['parent_record'](base,str(path.relative_to(base)),(stage,))
+    C['verify'](path,rec)
+    command = read(path/'command.json')
+    bundle = builds.get(rec['build_receipt_sha256'])
+    need(bundle is not None, f'missing matching native build for {path}')
+    build = read(bundle/'complete.json')
+    executable = native_stages[stage]
+    need(build['source_sha256']==rec['source_sha256'] and
+         build['outputs'][executable]==rec['executable_sha256']==command['executable_sha256'] and
+         digest(bundle/executable)==rec['executable_sha256'], f'build identity differs: {path}')
+    checked = rec['validation']
+    need(rec['nominal_omega']==float(case['omega_target']) and checked['beads']==int(case['total_beads'])
+         and math.isclose(checked['total_density'],.85,rel_tol=2e-4)
+         and all(math.isclose(side,float(case['written_box_side']),abs_tol=1e-8,rel_tol=0)
+                 for side in checked['box']), f'volume or density differs: {path}')
+    need(command['stage']==stage and command['seed']==rec['seed'] and
+         digest(path/'command.json')==rec['command_sha256'] and
+         read(path/'exit.json')['exit_code']==0, f'command or exit receipt differs: {path}')
+    if stage!='generate':
+        parents = {'equilibrate':('generate',),'extend':('equilibrate','extend'),
+                   'measure':('equilibrate','extend') if rec['segment']==1 else ('measure',)}
+        parent, predecessor, previous = C['parent_record'](base,rec['parent'],parents[stage])
+        need(parent!=path and (predecessor['stage'] not in ('extend','measure') or
+             stage=='measure' and rec['segment']==1 or predecessor['segment']<rec['segment']),
+             f'nonpreceding checkpoint: {path}')
+        need(digest(parent/'complete.json')==rec['parent_receipt_sha256'] and
+             digest(previous)==rec['input_sha256'], f'parent or checkpoint hash differs: {path}')
+        authenticate(base,parent,case,builds,verified)
+        if stage in ('extend','measure'):
+            info, _ = C['O']['read_segment'](path/'input.molecular.bin')
+            need(rec['end_step']==rec['steps']==info['steps'] and info['explicit']
+                 and rec['seed']==info['seed'] and rec['molecular_every']==info['cadence']
+                 and info['dt']==.01 and digest(path/'input.lammpsdat')==rec['input_sha256'],
+                 f'compact seal, cadence or input differs: {path}')
+            with state.open() as stream:
+                need(stream.readline().strip().endswith(f", step {rec['steps']}"),
+                     f'final checkpoint step differs: {path}')
+        if stage=='measure':
+            _, decision = A['measurement_decision'](base,rec)
+            candidate, _, _ = C['parent_record'](base,decision['candidate'],('equilibrate','extend'))
+            need(digest(candidate/'complete.json')==decision['candidate_receipt_sha256'] and
+                 (rec['segment']!=1 or parent==candidate) and
+                 (rec['segment']==1 or predecessor['acceptance_sha256']==rec['acceptance_sha256']),
+                 f'acceptance lineage differs: {path}')
+    verified[path] = rec
+    return rec
+
+
+def existing(base, case, builds, verified):
+    return {stage:[(path, authenticate(base,path,case,builds,verified))
+                   for path in sorted(base.glob(pattern)) if (path/'complete.json').is_file()]
+            for stage,pattern in patterns.items()}
+
+
+def production_match(rec, config):
+    return rec['steps']>=config['measurement_steps'] and rec['molecular_every']==config['molecular_every']
+
+
+def budget(case, recs):
+    cfg = settings[case['N']]
+    for window, keys in [('extension_steps',('molecular_every','extension_dump','extension_checkpoint')),
+                         ('measurement_steps',('molecular_every','dump_every','checkpoint_every'))]:
+        need(all(cfg[window]>0 and cfg[key]>0 and cfg[window]%cfg[key]==0 for key in keys),
+             f'inconsistent declared cadence for N={case["N"]}')
+    beads, arms = int(case['total_beads']), int(case['f'])
+    completed = any(production_match(rec,cfg) for _,rec in recs['measure'])
+    extension_count = 0 if recs['measure'] else max(0,policy['max_extensions']-len(recs['extend']))
+    steps = ((0 if recs['equilibrate'] or recs['measure'] else cfg['stage4_steps']+100000)
+             +extension_count*cfg['extension_steps']+(0 if completed else cfg['measurement_steps']))
+    # Conservative planning allowance for gzip dumps and retained checkpoints.
+    def raw(segment, cadence, dump):
+        return ((1+segment//cadence)*(24+80*arms)
+                +(1+segment//dump)*beads*64 + beads*4*160)
+    storage = (extension_count*raw(cfg['extension_steps'],cfg['molecular_every'],cfg['extension_dump'])
+               +(0 if completed else raw(cfg['measurement_steps'],cfg['molecular_every'],cfg['dump_every']))
+               +(0 if recs['generate'] else 2*beads*160))
+    # Include text correlations, figures and temporary analysis products.
+    storage += 160*(1+cfg['measurement_steps']//cfg['molecular_every'])*5
+    return steps*beads, storage, completed
+
+
+def preflight(matrix, builds, verified):
+    say(f'CPU libraries: NumPy {np.__version__}, SciPy {scipy.__version__}, Matplotlib {matplotlib.__version__}')
+    for executable in (C['P']['CXX'],C['P']['NVCC']):
+        need(os.access(executable,os.X_OK),f'missing compiler: {executable}')
+        say(str(executable))
+    gpu = subprocess.check_output(['nvidia-smi','--query-gpu=index,name,compute_cap,memory.free,uuid',
+                                  '--format=csv,noheader,nounits'],text=True).strip()
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES')
+    devices = [line.split(', ') for line in gpu.splitlines()]
+    tokens = visible.split(',') if visible is not None else []
+    selected = devices[0] if devices and visible is None else next(
+        (row for row in devices if tokens and (tokens[0]==row[0] or row[4].startswith(tokens[0]))
+         and tokens[0]),None)
+    need(selected is not None and selected[2]=='6.1' and int(selected[3])>=2048,
+         'need a visible sm_61 GPU with at least 2 GiB free for this build')
+    say(f"GPU: {', '.join(selected)} (free MiB); native build receipts: {len(builds)}")
+    need(root.is_dir() and root.resolve()==root and os.access(root,os.W_OK|os.X_OK),
+         f'canonical output parent is not writable: {root}')
+    need((C['DATA']/'manifests/systems.csv').is_file() and
+         (C['DATA']/'analysis/dynamics/molecular_conformations_v1/summaries/overlap.csv').is_file(),
+         'missing canonical manuscripts inputs for overlap comparison')
+    total_work, total_bytes, valid_boxes = 0,0,0
+    blocked = {}
+    for case_id,replica,case in matrix:
+        base = C['history'](case_id,replica)
+        try:
+            recs = existing(base,case,builds,verified)
+            updates, bytes_, done = budget(case,recs)
+            state = (f'{len(recs["generate"])} gen, {len(recs["equilibrate"])} E1, '
+                     f'{len(recs["extend"])} extension, '
+                     f'{len(recs["measure"])} measurement; '
+                     f'{"production satisfies requested window" if done else "production needed"}')
+            total_work += updates
+            total_bytes += bytes_
+            valid_boxes += 1
+        except (OSError,ValueError,TypeError,KeyError) as error:
+            state = f'blocked by existing evidence: {error}'
+            blocked[case_id,replica] = str(error)
+        say(f"{case_id} {replica} | {case['total_beads']} beads | L={case['written_box_side']} σ | {state}")
+    free = shutil.disk_usage(root).free
+    gib = 2**30
+    reserve = math.ceil(total_bytes*1.35)+2*gib
+    say(f'{valid_boxes}/{len(matrix)} boxes eligible to proceed, {free/gib:.1f} GiB free, '
+        f'{total_bytes/gib:.1f} GiB estimated new output, {reserve/gib:.1f} GiB with reserve')
+    say(f"Planned upper allowance {total_work:.3g} bead-steps; "
+        f"rough loop time {total_work/225e6/3600:.1f}–{total_work/45e6/3600:.1f} h "
+        "at observed pilot/legacy rates, plus startup, I/O and analysis. Retries add cost.")
+    need(max(int(case['total_beads']) for _,_,case in matrix)<=60000 and free>=reserve,
+         'particle count or disk headroom exceeds launcher envelope')
+    need(valid_boxes>0, 'no independent boxes can proceed')
+    return blocked
+
+
+def stage(base, case, mode, segment=1, parent=None, decision=1):
+    args = SimpleNamespace(mode=mode,case=base.parent.name,replica=base.name,segment=segment,
+                           parent=str(parent.relative_to(base)) if parent else None,decision=decision,
+                           steps=None,every=None,dump=None,restart=None)
+    location = C['stage_dir'](base,mode,segment)
+    for attempt in range(policy['native_attempts_per_launch']):
+        need(shutil.disk_usage(root).free>=2*2**30, 'less than 2 GiB free before starting native stage')
+        try:
+            C['work'](args,case,base,progress=lambda log: say(f'  Running {mode} | {log}'))
+            return next(p for p in sorted(location.glob('attempt-*')) if (p/'complete.json').is_file())
+        except subprocess.CalledProcessError:
+            traceback.print_exc()
+            if attempt+1==policy['native_attempts_per_launch']:
+                raise
+            say(f'  {mode} exited unsuccessfully. Retrying once in a new attempt.')
+
+
+def screen(diagnostic):
+    blocks = diagnostic['blocks']
+    need(len(blocks)>=2,'missing full-WCA blocks')
+    first,last = blocks[0],blocks[-1]
+    temperatures = [float(block['temperature']) for block in blocks]
+    need(all(math.isfinite(value) and .5<=value<=1.5 for value in temperatures)
+         and 0<float(diagnostic['maximum_sampled_bond'])<1.5, 'nonfinite or extreme block temperature or invalid sampled bond')
+    lo,hi = policy['temperature_block_range']
+    warnings = []
+    if not all(lo<=value<=hi for value in temperatures):
+        warnings.append('temperature outside block screening range')
+    if diagnostic['image_contact']:
+        warnings.append('periodic-image contact in sampled configurations')
+    for size,margin in [('rg_rms',settings['equivalence']['overlap_factor']**(1/3)),
+                        ('arm_rms',settings['equivalence']['arm_size_factor'])]:
+        if size in first:
+            ratio = float(last[size])/float(first[size])
+        else:
+            field = {'rg_rms':'rg2','arm_rms':'arm2'}[size]
+            ratio = math.sqrt(float(last[field])/float(first[field]))
+        need(math.isfinite(ratio) and ratio>0,'nonfinite molecular size drift')
+        if not 1/margin<=ratio<=margin:
+            warnings.append(f'{size} early/late change exceeds screening margin')
+    for field, key in [('potential_per_bead','potential_drift_per_bead'),
+                       ('asphericity','asphericity_drift'),('bend','bend_drift')]:
+        if first.get(field) is not None and last.get(field) is not None:
+            change = abs(float(last[field])-float(first[field]))
+            need(math.isfinite(change),f'nonfinite {field}')
+            if change>policy[key]:
+                warnings.append(f'{field} early/late change exceeds screening margin')
+    return warnings
+
+
+def prepare(base,case,recs,builds,verified):
+    generation = recs['generate'][-1][0] if recs['generate'] else stage(base,case,'generate')
+    say('  Generation: complete')
+    initial = recs['equilibrate'][-1][0] if recs['equilibrate'] else stage(
+        base,case,'equilibrate',parent=generation)
+    authenticate(base,initial,case,builds,verified)
+    say('  Initial equilibration: complete')
+    candidate = initial
+    for segment in range(1,policy['max_extensions']+1):
+        previous = [p for p,rec in recs['extend'] if rec['segment']==segment]
+        extension = previous[-1] if previous else stage(base,case,'extend',segment,parent=candidate)
+        rec = authenticate(base,extension,case,builds,verified)
+        need(rec['parent']==str(candidate.relative_to(base)), 'inconsistent extension lineage')
+        candidate = extension
+        diagnostic = C['inspect_candidate'](candidate,rec)
+        warnings = screen(diagnostic)
+        decisions = sorted((base/'metadata').glob('decision-*.json'),reverse=True)
+        for marker in decisions:
+            old = read(marker)
+            if old['candidate']==str(candidate.relative_to(base)):
+                if old['decision']=='reject':
+                    warnings.append('candidate previously rejected')
+                break
+        if not warnings:
+            break
+        say(f'  Extension {segment}: {"; ".join(warnings)}')
+    for marker in sorted((base/'metadata').glob('decision-*.json'),reverse=True):
+        old = read(marker)
+        if old['candidate']==str(candidate.relative_to(base)):
+            need(old['decision']!='reject','final candidate was explicitly rejected')
+            if old.get('warnings',[])==warnings:
+                return int(marker.stem.split('-')[-1])
+            break
+    reason = ('Extension limit reached. Numerical completion with unresolved screening flags.'
+              if warnings else 'Full-WCA extension passed launcher numerical and drift screens.')
+    marker = C['decision'](base,SimpleNamespace(mode='accept',parent=str(candidate.relative_to(base)),
+                           reason=reason),automatic_warnings=warnings,diagnostic=diagnostic)
+    say('  Equilibration: provisional' if warnings else '  Equilibration: screening complete')
+    return int(marker.stem.split('-')[-1])
+
+
+def process(base,case,recs,builds,verified):
+    cfg = settings[case['N']]
+    measurements = recs['measure']
+    good = [(p,r) for p,r in measurements if production_match(r,cfg)]
+    if good:
+        path, rec = max(good,key=lambda pair:pair[1]['steps'])
+        say('  Production: verified reuse')
+    elif measurements:
+        previous, prev = measurements[-1]
+        decision, _ = A['measurement_decision'](base,prev)
+        say(f"  Retaining {prev['duration_tau']:g} τ as an earlier separate segment")
+        path = stage(base,case,'measure',prev['segment']+1,parent=previous,
+                     decision=int(decision.stem.split('-')[-1]))
+        rec = authenticate(base,path,case,builds,verified)
+    else:
+        decision = prepare(base,case,recs,builds,verified)
+        path = stage(base,case,'measure',decision=decision)
+        rec = authenticate(base,path,case,builds,verified)
+    say('  Production: complete')
+    say(f'  Running analysis | {base.name} {path.name}')
+    # Keep prior short measurements available as segment diagnostics only.
+    for previous,_ in measurements:
+        if previous!=path:
+            A['analyze'](base.parent.name,base.name,str(previous.relative_to(base)),version)
+    relative = str(path.relative_to(base))
+    analysis = A['analyze'](base.parent.name,base.name,relative,version)
+    _, approval = A['measurement_decision'](base,rec)
+    flags = list(approval.get('warnings',[]))
+    metadata = read(analysis/'complete.json')
+    if metadata['image_contacts']:
+        flags.append(f"{metadata['image_contacts']}/{metadata['image_snapshots']} sampled production frames have image contacts")
+    assessed = A['evaluation'](analysis,metadata)
+    flags.extend(f"{quantity}: {assessed[quantity]['quality']}" for quantity in A['PRIMARY']
+                 if assessed[quantity]['quality']!='usable')
+    say(f'  Analysis: complete | {analysis}')
+    return dict(case=base.parent.name,replica=base.name,attempt=relative,
+                receipt=digest(path/'complete.json'),analysis_receipt=digest(analysis/'complete.json'),
+                warnings=flags,status='complete')
+
+
+def publish(attempt, results):
+    successes = [r for r in results if r['status']=='complete']
+    if not successes:
+        return None
+    plan = attempt/'selection.csv'
+    A['csv_file'](plan,({key:r[key] for key in ('case','replica','attempt')} for r in successes))
+    identity = dict(selection=digest(plan),
+                    source_analysis_receipts=[r['analysis_receipt'] for r in successes],
+                    analysis=A['analysis_sources'](), figures=digest(HERE/'FIGURE.txt'),
+                    original_overlap=digest(C['DATA']/'analysis/dynamics/molecular_conformations_v1/summaries/overlap.csv'),
+                    original_systems=digest(C['DATA']/'manifests/systems.csv'))
+    key = hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:16]
+    stem = f'campaign-{key}'
+    published = sorted(version.glob(stem+'-*'))
+    for folder in published:
+        if (folder/'publication.json').is_file():
+            marker = read(folder/'publication.json')
+            need(marker['identity']==identity,'summary identity differs')
+            C['verify'](folder,read(folder/'complete.json'))
+            C['verify'](folder,marker)
+            return folder
+    output = version/f'{stem}-{len(published)+1:03d}'
+    A['compare'](plan,version,output)
+    A['generate_figures'](output)
+    products = {str(path.relative_to(output)):digest(path)
+                for path in sorted((output/'figures').iterdir()) if path.is_file()}
+    need(len(products)==18,'expected six independently editable PDF/PNG figure sets')
+    write(output/'publication.json',dict(identity=identity,outputs=products))
+    return output
+
+
+def journal(attempt, results, published=None, error=None, finished=False):
+    successes = [r for r in results if r['status']=='complete']
+    failures = [r for r in results if r['status']!='complete']
+    write(attempt/'status.json',dict(finished=finished,expected=30,complete=len(successes),
+          failures=len(failures),cases=results,publication=str(published) if published else None,
+          publication_error=error))
+    if finished:
+        lines = ['# R8b.2 launcher summary','',f'Completed boxes: {len(successes)}/30.',
+                 f'Failed or blocked boxes: {len(failures)}.',
+                 f'Scientific report: {published/"report.md" if published else "unavailable"}.',
+                 '', '| Box | State | Warnings or error |',
+                 '|---|---|---|']
+        for rec in results:
+            message = ' · '.join(rec.get('warnings',[])) or rec.get('error','')
+            message = message.replace('|','/').replace('\n',' ')
+            lines.append(f"| {rec['case']} {rec['replica']} | {rec['status']} | {message} |")
+        if error:
+            lines.extend(['',error])
+        (attempt/'summary.md').write_text('\n'.join(lines)+'\n')
+
+
+def run_campaign(matrix):
+    with C['lock'](root):
+        builds = receipts()
+        verified = {}
+        blocked = preflight(matrix,builds,verified)
+        attempt = C['fresh_attempt'](version/'campaign_runs')
+        logdir = attempt/'histories'
+        logdir.mkdir()
+        os.environ.setdefault('MPLCONFIGDIR', str(attempt/'.matplotlib'))
+        write(attempt/'launch.json',dict(git=C['git']('rev-parse','HEAD'),
+              started=datetime.now().astimezone().isoformat(),
+              settings_sha256=digest(HERE/'settings.json'),requested=[f'{case}/{rep}' for case,rep,_ in matrix]))
+        journal(attempt,[])
+        say(f'Campaign log and status | {attempt}')
+        try:
+            with (attempt/'build.log').open('x') as log, redirect_stdout(log), redirect_stderr(log):
+                try:
+                    C['build']()
+                except Exception:
+                    traceback.print_exc()
+                    raise
+        except Exception as error:
+            journal(attempt,[],error=f'Build failed: {error}. See {attempt/"build.log"}',finished=True)
+            raise
+        builds = receipts()
+        results = []
+        for index,(case_id,rep,case) in enumerate(matrix,1):
+            log = logdir/f'{case_id}_{rep}.log'
+            say(f'R8b.2 [{index:02d}/{len(matrix)}] {case_id} {rep} | {log}')
+            with log.open('x',buffering=1) as stream, redirect_stdout(stream), redirect_stderr(stream):
+                try:
+                    if (case_id,rep) in blocked:
+                        raise ValueError(blocked[case_id,rep])
+                    base = C['history'](case_id,rep)
+                    with C['lock'](base):
+                        # Refresh discovery under the history lock.
+                        recs = existing(base,case,builds,verified)
+                        item = process(base,case,recs,builds,verified)
+                except Exception as error:
+                    traceback.print_exc()
+                    item = dict(case=case_id,replica=rep,status='failed',error=str(error))
+                    say(f'  Failed | {log}')
+            results.append(dict(item,log=str(log)))
+            journal(attempt,results)
+        published, failure = None,None
+        with (attempt/'publication.log').open('x',buffering=1) as stream, redirect_stdout(stream), redirect_stderr(stream):
+            try:
+                published = publish(attempt,results)
+            except Exception as error:
+                traceback.print_exc()
+                failure = 'Publication failure: '+str(error)
+        journal(attempt,results,published,failure,finished=True)
+        finished = sum(r['status']=='complete' for r in results)
+        say(f'{finished}/{len(matrix)} complete | {attempt/"summary.md"}')
+        if published:
+            say(f'Scientific report and figures | {published}')
+        if failure:
+            say(f'Publication failed | {attempt/"publication.log"}')
+        return int(finished!=len(matrix) or published is None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check',action='store_true')
+    args = parser.parse_args()
+    cases = C['cases']()
+    matrix = [(name,rep,cases[name]) for name in sorted(cases,key=lambda item:(item.endswith('O010'),item))
+              for rep in C['REPLICAS']]
+    if args.check:
+        blocked = preflight(matrix,receipts(),{})
+        return int(bool(blocked))
+    return run_campaign(matrix)
+
+
+if __name__=='__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError) as error:
+        say(f'Launcher stopped: {error}')
+        raise SystemExit(1)

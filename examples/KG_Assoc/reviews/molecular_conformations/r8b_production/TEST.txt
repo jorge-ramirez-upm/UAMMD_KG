@@ -20,9 +20,9 @@ for key,case in cases.items():
         assert math.isclose(float(cases[key[:-3]+'020']['rhopoly_argument']),
                             2*float(case['rhopoly_argument']),rel_tol=1e-10)
     setting = C['SETTINGS'][case['N']]
-    for name in ('extension_steps','measurement_steps'):
-        assert all(setting[name]%setting[key]==0 for key in
-                   ('molecular_every','dump_every','checkpoint_every'))
+    for name, keys in [('extension_steps',('molecular_every','extension_dump','extension_checkpoint')),
+                       ('measurement_steps',('molecular_every','dump_every','checkpoint_every'))]:
+        assert all(setting[name]%setting[key]==0 for key in keys)
 seeds = {C['run_seed'](case,rep,stage,seg,attempt) for case in cases.values()
          for rep in C['REPLICAS'] for stage in ('generate','equilibrate','extend','measure')
          for seg in (1,99) for attempt in (1,99)}
@@ -41,3 +41,15 @@ curve,lag,result = M['correlate'](t,x,False)
 np.testing.assert_allclose(curve,np.cos(lag),atol=1e-11)
 assert abs(result['tau_1e']-math.acos(1/math.e))<.01 and curve.min()<0
 print('R8b.2 focused synthetic checks passed')
+
+L = runpy.run_path(str(HERE/'LAUNCH.txt'))
+config = C['SETTINGS']['10']
+assert not L['production_match']({'steps':2000000,'molecular_every':100},config)
+assert L['production_match']({'steps':5000000,'molecular_every':100},config)
+sample = dict(blocks=[dict(temperature=1.,rg_rms=3.,arm_rms=4.),
+                      dict(temperature=1.,rg_rms=3.,arm_rms=4.)],
+              maximum_sampled_bond=1.2,image_contact=False)
+assert not L['screen'](sample)
+sample['blocks'][-1]['rg_rms'] = 3.5
+sample['image_contact'] = True
+assert len(L['screen'](sample))==2

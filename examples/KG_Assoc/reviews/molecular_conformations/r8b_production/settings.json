@@ -1,6 +1,7 @@
 {
-  "10": {"stage4_steps": 600000, "extension_steps": 600000, "measurement_steps": 2000000, "molecular_every": 100, "dump_every": 20000, "checkpoint_every": 200000, "slow_planning_tau": 350},
-  "20": {"stage4_steps": 1200000, "extension_steps": 1200000, "measurement_steps": 3000000, "molecular_every": 200, "dump_every": 30000, "checkpoint_every": 300000, "slow_planning_tau": 900},
-  "40": {"stage4_steps": 3000000, "extension_steps": 2000000, "measurement_steps": 4000000, "molecular_every": 200, "dump_every": 40000, "checkpoint_every": 400000, "slow_planning_tau": 2200},
+  "10": {"stage4_steps": 1200000, "extension_steps": 600000, "measurement_steps": 5000000, "molecular_every": 100, "dump_every": 100000, "checkpoint_every": 500000, "slow_planning_tau": 350, "extension_dump": 20000, "extension_checkpoint": 200000},
+  "20": {"stage4_steps": 2400000, "extension_steps": 1200000, "measurement_steps": 10000000, "molecular_every": 200, "dump_every": 200000, "checkpoint_every": 1000000, "slow_planning_tau": 900, "extension_dump": 40000, "extension_checkpoint": 300000},
+  "40": {"stage4_steps": 6000000, "extension_steps": 2000000, "measurement_steps": 20000000, "molecular_every": 500, "dump_every": 400000, "checkpoint_every": 2000000, "slow_planning_tau": 2200, "extension_dump": 100000, "extension_checkpoint": 400000},
+  "launcher": {"max_extensions": 3, "native_attempts_per_launch": 2, "temperature_block_range": [0.9, 1.1], "potential_drift_per_bead": 0.1, "asphericity_drift": 0.15, "bend_drift": 0.15},
   "equivalence": {"overlap_factor": 1.15, "arm_size_factor": 1.10, "time_factor": 1.30}
 }

@@ -185,12 +185,13 @@ def prepare_snapshot(path, case, parent=None):
                 solvent_beads=int(case['solvent_beads']))
 
 
-def decision(base, args):
+def decision(base, args, automatic_warnings=None, diagnostic=None):
     candidate, rec, _ = parent_record(base,args.parent,('equilibrate','extend'))
     verify(candidate,rec)
     need(args.reason and args.reason.strip(), 'record a scientific reason with --reason')
-    diagnostic = inspect_candidate(candidate, rec)
-    if args.mode=='accept':
+    if diagnostic is None:
+        diagnostic = inspect_candidate(candidate, rec)
+    if args.mode=='accept' and automatic_warnings is None:
         need(not diagnostic['image_contact'], 'final or sampled periodic image contact in candidate')
         if rec['case'].startswith('F04_N040'):
             need(rec['stage']=='extend', 'review a sampled full-WCA extension before accepting N=40')
@@ -200,8 +201,10 @@ def decision(base, args):
     path = folder/f'decision-{n:03d}.json'
     write(path,dict(candidate=args.parent, candidate_receipt_sha256=digest(candidate/'complete.json'),
                     decision=args.mode,reason=args.reason, reviewer=os.environ.get('USER','unknown'),
-                    unix_time=time.time(), diagnostic=diagnostic))
+                    unix_time=time.time(), diagnostic=diagnostic,
+                    automatic=automatic_warnings is not None, warnings=automatic_warnings or []))
     print(path)
+    return path
 
 
 def inspect_candidate(where, rec):
@@ -244,7 +247,7 @@ def stage_dir(base, stage, segment):
     return base/('equilibration' if stage=='extend' else 'measurement')/f'segment-{segment:03d}'
 
 
-def work(args, case, base):
+def work(args, case, base, progress=None):
     stage, parent, accepted = args.mode, None, None
     if stage=='equilibrate':
         parent = parent_record(base,args.parent,('generate',))
@@ -267,8 +270,10 @@ def work(args, case, base):
     step_key = {'equilibrate':'stage4_steps','extend':'extension_steps','measure':'measurement_steps'}
     steps = (args.steps or settings[step_key[stage]]) if stage!='generate' else None
     molecular = args.every if args.every is not None else settings['molecular_every']
-    dump = args.dump if args.dump is not None else settings['dump_every']
-    restart = args.restart if args.restart is not None else min(steps or 0, settings['checkpoint_every'])
+    dump_key = 'extension_dump' if stage=='extend' else 'dump_every'
+    restart_key = 'extension_checkpoint' if stage=='extend' else 'checkpoint_every'
+    dump = args.dump if args.dump is not None else settings[dump_key]
+    restart = args.restart if args.restart is not None else min(steps or 0, settings[restart_key])
     if steps:
         need(steps>=10000 if eq else steps>0, 'too few steps for this stage')
         need(steps%1000==0 if eq else
@@ -323,6 +328,8 @@ def work(args, case, base):
     gpu = subprocess.check_output(['nvidia-smi','--query-gpu=index,name,uuid,driver_version',
                                    '--format=csv'],text=True).strip() if stage!='generate' else None
     print(f'{stage} {args.case}/{args.replica} → {where}',flush=True)
+    if progress:
+        progress(where/'stderr.log')
     try:
         command([where_build/executable,*argv],where,dict(info,seed=seed,gpu=gpu))
         extra = {}

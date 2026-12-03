@@ -128,23 +128,50 @@ def correlate(times, values, center):
                 integrated_time=integral,integration_end_tau=end)
 
 
+def analysis_sources():
+    return {path.name:digest(path) for path in (HERE/'ANALYSIS.txt',HERE/'CAMPAIGN.txt',
+             HERE/'settings.json',HERE.parent/'GEOMETRY.txt',HERE.parent/'r8b_observer/OBSERVABLES.txt',
+             HERE.parent/'r8b_pilot/ANALYZE.txt')}
+
+
+def analysis_target(version, where, source_sha, code):
+    import hashlib
+    revision = hashlib.sha256(json.dumps(code,sort_keys=True).encode()).hexdigest()[:10]
+    relative = where.relative_to(C['PRODUCTION'])
+    target = version/'per_history'/relative.parent/(relative.name+'-'+source_sha[:10]+'-'+revision)
+    candidates = [target,*sorted((target.parent/(target.name+'-retry')).glob('attempt-*'),reverse=True)]
+    for path in candidates:
+        if (path/'complete.json').is_file():
+            receipt = read(path/'complete.json')
+            need(receipt['source_receipt_sha256']==source_sha and receipt['analysis_sources']==code,
+                 'analysis receipt identity differs')
+            C['verify'](path,receipt)
+            return path, True
+    # The first manual campaign used the same numerical segment analysis.
+    legacy = version/'per_history'/relative.parent/(relative.name+'-'+source_sha[:10])
+    if (legacy/'complete.json').is_file():
+        receipt = read(legacy/'complete.json')
+        original = {
+            'ANALYSIS.txt':'4ffe61eb1f23d72fcdfa2528f90a9f5a70209de0ec447ce77374034b06192efd',
+            'CAMPAIGN.txt':'1ab1c7cff2a8ca23b6e99dc9d464183a2b32e89700435f1a28969677ddc244d3',
+            'settings.json':'a478273aa244e47682fac89ae9fcfd27d682f361e91a06864e3d7460562f4b35',
+        }
+        if receipt['source_receipt_sha256']==source_sha and receipt['analysis_sources']==dict(code,**original):
+            C['verify'](legacy,receipt)
+            return legacy, True
+    return target, False
+
+
 def analyze(case, replica, name, version):
     base = C['history'](case,replica)
     where, rec, _ = C['parent_record'](base,name,('measure','extend'))
     C['verify'](where,rec)
-    target = version/'per_history'/where.relative_to(C['PRODUCTION'])
-    target = target.parent/(target.name+'-'+digest(where/'complete.json')[:10])
     source_sha = digest(where/'complete.json')
-    code = {path.name:digest(path) for path in (HERE/'ANALYSIS.txt',HERE/'CAMPAIGN.txt',
-             HERE/'settings.json',HERE.parent/'GEOMETRY.txt',HERE.parent/'r8b_observer/OBSERVABLES.txt',
-             HERE.parent/'r8b_pilot/ANALYZE.txt')}
-    if (target/'complete.json').is_file():
-        prior = read(target/'complete.json')
-        need(prior['source_receipt_sha256']==source_sha and prior['analysis_sources']==code,
-             'analysis input or code changed; select a fresh analysis version')
-        C['verify'](target,prior)
+    code = analysis_sources()
+    target, complete = analysis_target(version,where,source_sha,code)
+    if complete:
         print(target)
-        return
+        return target
     if target.exists():
         target = C['fresh_attempt'](target.parent/(target.name+'-retry'))
     else:
@@ -184,6 +211,7 @@ def analyze(case, replica, name, version):
           image_snapshots=len(snap),max_span_over_box=max(r['max_span_over_box'] for r in snap),
           outputs=C['hashes'](target)))
     print(target)
+    return target
 
 
 def interval(values, confidence=.95):
@@ -274,17 +302,9 @@ def selected(plan, version):
         base = C['history'](*key)
         where, rec, _ = C['parent_record'](base,row['attempt'],('measure',))
         original_receipt = digest(where/'complete.json')
-        relative = where.relative_to(C['PRODUCTION'])
-        prefix = relative.name+'-'+original_receipt[:10]
-        parent = version/'per_history'/relative.parent
-        paths = [parent/prefix,*sorted((parent/(prefix+'-retry')).glob('attempt-*'),reverse=True)]
-        path = next((p for p in paths if (p/'complete.json').is_file()),None)
-        need(path is not None,f'analyze selected segment first: {key}')
+        path, complete = analysis_target(version,where,original_receipt,analysis_sources())
+        need(complete,f'analyze selected segment first: {key}')
         receipt = read(path/'complete.json')
-        need(receipt['source_receipt_sha256']==original_receipt,'stale per-history analysis')
-        need(digest(HERE/'ANALYSIS.txt')==receipt['analysis_sources']['ANALYSIS.txt'],
-             'analysis revision differs, regenerate into a new version')
-        C['verify'](path,receipt)
         picks[key] = path,receipt,evaluation(path,receipt)
     need(picks,'selection table is empty')
     return picks
@@ -313,13 +333,19 @@ def ensemble_curves(picked):
                            lo95=lo,hi95=hi)
 
 
-def equilibration_blocks(info):
-    measurement = read(Path(info['source'])/'complete.json')
-    base = C['history'](info['case'],info['replica'])
+def measurement_decision(base, measurement):
     matches = [p for p in (base/'metadata').glob('decision-*.json')
                if digest(p)==measurement['acceptance_sha256']]
     need(len(matches)==1,'measurement equilibration decision is missing or ambiguous')
     decision = read(matches[0])
+    need(decision['decision']=='accept','measurement used a rejected candidate')
+    return matches[0], decision
+
+
+def equilibration_blocks(info):
+    measurement = read(Path(info['source'])/'complete.json')
+    base = C['history'](info['case'],info['replica'])
+    _, decision = measurement_decision(base,measurement)
     accepted, receipt, _ = C['parent_record'](base,decision['candidate'],('equilibrate','extend'))
     need(digest(accepted/'complete.json')==decision['candidate_receipt_sha256'],
          'measurement equilibration receipt changed')
@@ -348,9 +374,11 @@ def compare(plan, version, output):
     per_box, all_blocks, distributions, curves = tables
     for (case, rep),(path,info,result) in picked.items():
         prefix = dict(case=case,replica=rep)
+        _, prep = measurement_decision(C['history'](case,rep),read(Path(info['source'])/'complete.json'))
+        prep_warning = ' | '.join(prep.get('warnings',[]))
         per_box.extend(dict(**prefix,observable=name,**data,duration_tau=info['duration_tau'],
                             image_contacts=info['image_contacts'],image_snapshots=info['image_snapshots'],
-                            volume=info['volume']) for name,data in result.items())
+                            preparation_warning=prep_warning,volume=info['volume']) for name,data in result.items())
         all_blocks.extend(dict(**prefix,**row) for row in rows(path/'blocks.csv'))
         distributions.extend(dict(**prefix,**row) for row in rows(path/'distributions.csv'))
         # Keep complete signed curves per history. Retain a logarithmically thinned
@@ -377,7 +405,8 @@ def compare(plan, version, output):
                                           math.exp(hi) if hi is not None else None,
                                           margins()[observable])
             low,high = interval(values)
-            curves_usable = (len(group)==3 and all(r['quality']=='usable' for r in group)
+            curves_usable = (len(group)==3 and all(r['quality']=='usable' and
+                             not r['preparation_warning'] for r in group)
                              and drift_status=='equivalent')
             image = sum(r['image_contacts'] for r in group)
             integrated = [r['integrated_time'] for r in group if r['integrated_time'] is not None]
@@ -392,6 +421,7 @@ def compare(plan, version, output):
                   integrated_lo95=il if len(integrated)==3 and curves_usable else None,
                   integrated_hi95=ih if len(integrated)==3 and curves_usable else None,
                   qualified_for_box_test=curves_usable and not image,
+                  preparation_warning_boxes=sum(bool(r['preparation_warning']) for r in group),
                   image_contacts=image,image_snapshots=sum(r['image_snapshots'] for r in group)))
     csv_file(output/'system_summary.csv',summary)
     csv_file(output/'ensemble_correlations.csv',ensemble_curves(picked))
@@ -522,17 +552,23 @@ def main():
     else:
         output = args.output.resolve()
         need(output.parent==version and (output/'complete.json').is_file(),'summary output is incomplete')
-        figures = output/'figures'
-        figures.mkdir(exist_ok=True)
-        for name in ('stationarity','molecular_sizes','arm_relaxation','box_comparison',
-                     'architecture_relaxation','overlap'):
-            script = figures/f'{name}.py'
-            if not script.exists():
-                script.write_text((HERE/'FIGURE.txt').read_text().replace('MODE = None',f'MODE = {name!r}'))
-            import subprocess
-            import sys
-            subprocess.run([sys.executable,script],check=True)
-            print(script)
+        generate_figures(output)
+
+
+def generate_figures(output):
+    import subprocess
+    import sys
+
+    figures = output/'figures'
+    figures.mkdir(exist_ok=True)
+    template = (HERE/'FIGURE.txt').read_text()
+    for name in ('stationarity','molecular_sizes','arm_relaxation','box_comparison',
+                 'architecture_relaxation','overlap'):
+        script = figures/f'{name}.py'
+        if not script.exists():
+            script.write_text(template.replace('MODE = None',f'MODE = {name!r}'))
+        subprocess.run([sys.executable,script],check=True,stdout=sys.stdout,stderr=sys.stderr)
+        print(script)
 
 
 if __name__=='__main__':
