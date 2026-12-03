@@ -19,11 +19,17 @@
 #include "kg_cli.cuh"
 #include "kg_interactors.cuh"
 #include "kg_lammps_io.cuh"
+#include "kg_measurement_seed.hpp"
+#include "kg_molecular_observer.cuh"
 #include "kg_runtime.cuh"
 
+#include <cerrno>
 #include <chrono>
+#include <iomanip>
+#include <sys/stat.h>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <vector>
 
 #include <thrust/device_vector.h>
@@ -31,7 +37,7 @@
 // --------------------------
 // main
 // --------------------------
-int main(int argc, char** argv){
+int main(int argc, char** argv) try {
   using namespace uammd;
   using kg::SimParams;
   using kg::deriveDumpFilename;
@@ -44,7 +50,7 @@ int main(int argc, char** argv){
   // 1. Read user options or fall back to defaults.
   SimParams par;
   try{
-    par = kg::parseArgs(argc, argv);
+    par = kg::parseArgs(argc, argv, true);
   } catch(const std::exception& e){
     std::cerr << "Argument error: " << e.what() << "\nUse --help\n";
     return 1;
@@ -83,6 +89,32 @@ int main(int argc, char** argv){
   }
   if(par.gzipDump){
     dumpFile += ".gz";
+  }
+
+  const bool recordMeasurement = par.hasSeed || par.molecularEvery > 0;
+  std::string measurementFile;
+  std::string molecularFile;
+  if (recordMeasurement) {
+    if (par.steps < 0 || !std::isfinite(par.dt) || par.dt <= 0) {
+      throw std::runtime_error("Measurement requires nonnegative steps and finite positive dt");
+    }
+    const auto stem = kg::detail::stripLammpsDatExtension(par.dataFile);
+    measurementFile = stem + ".measurement.json";
+    molecularFile = stem + ".molecular.bin";
+    // A measurement segment must have its own stem. Preserve older segments
+    // and failed attempts, including dangling links.
+    for (const auto& path : {measurementFile, molecularFile, gtFile, thermoFile,
+                            deriveDumpFilename(par.dataFile),
+                            deriveDumpFilename(par.dataFile) + ".gz",
+                            deriveRestartFilename(par.dataFile, 1),
+                            deriveRestartFilename(par.dataFile, 2),
+                            deriveRestartFilename(par.dataFile, 1) + ".partial",
+                            deriveRestartFilename(par.dataFile, 2) + ".partial"}) {
+      struct stat entry;
+      if (lstat(path.c_str(), &entry) == 0 || errno != ENOENT) {
+        throw std::runtime_error("Measurement output exists or is inaccessible: " + path);
+      }
+    }
   }
 
   // 3. Translate the LAMMPS box/particle data into the centered periodic
@@ -132,8 +164,52 @@ int main(int argc, char** argv){
   if(par.removeCOMVelocity){
     kg::removeCenterOfMassVelocity(pd, false);
   }
+  if (par.hasSeed) {
+    const auto state = kg::measurementSeedState(par.seed);
+    sys->rng().setSeed(state.first, state.second);
+  }
+  auto predictedRng = sys->rng();
+  uint32_t effectiveSeed = 0;
+  if (recordMeasurement) {
+    predictedRng.next32();
+    predictedRng.next32();
+    effectiveSeed = predictedRng.next32();
+    if (par.hasSeed && effectiveSeed != par.seed) {
+      throw std::runtime_error("Explicit seed does not match the GJ constructor's RNG draw");
+    }
+  }
   auto integrator = std::make_shared<NVT>(pd, ip);
+  if (recordMeasurement) {
+    auto actualRng = sys->rng();
+    for (int draw = 0; draw < 2; ++draw) {
+      if (predictedRng.next() != actualRng.next()) {
+        throw std::runtime_error("GJ constructor changed its host RNG consumption");
+      }
+    }
+    // This startup record also survives a failed trajectory.
+    std::ofstream metadata(measurementFile);
+    metadata.exceptions(std::ios::failbit | std::ios::badbit);
+    metadata << std::setprecision(17)
+             << "{\n  \"effective_seed\": " << effectiveSeed
+             << ",\n  \"explicit_seed\": " << (par.hasSeed ? "true" : "false")
+             << ",\n  \"steps\": " << par.steps << ",\n  \"dt\": " << par.dt
+             << ",\n  \"molecular_every\": " << par.molecularEvery
+             << ",\n  \"dump_every\": " << par.dumpEvery
+             << ",\n  \"thermo_every\": " << par.thermoEvery
+             << ",\n  \"restart_every\": " << par.restartEvery << "\n}\n";
+    metadata.close();
+    System::log<System::MESSAGE>("[KG] GJ effective seed %u (explicit=%d)",
+                                 effectiveSeed, int(par.hasSeed));
+  }
   const cudaStream_t samplingStream = integrator->getStream();
+
+  std::unique_ptr<kg::MolecularObserver> molecular;
+  if (par.molecularEvery > 0) {
+    molecular.reset(new kg::MolecularObserver(
+        molecularFile, kg::molecularTopology(ld.type, ld.mol, ld.bonds),
+        {{ld.xhi - ld.xlo, ld.yhi - ld.ylo, ld.zhi - ld.zlo}},
+        par.feneR0, par.dt, par.steps, par.molecularEvery, effectiveSeed, par.hasSeed));
+  }
 
   // Register both force contributions with the integrator so each time step
   // includes nonbonded and bonded forces.
@@ -234,7 +310,11 @@ int main(int argc, char** argv){
 
   // 8. Write the initial state and seed the stress correlators with the
   // step-0 sample before the first integration step happens.
-  kg::appendLAMMPSDumpFrame(dump, 0, ld, pd, ld.xlo, ld.xhi, ld.ylo, ld.yhi, ld.zlo, ld.zhi);
+  if (molecular) {
+    molecular->sample(0, *pd, samplingStream);
+  }
+  kg::appendLAMMPSDumpFrame(dump, 0, ld, pd, ld.xlo, ld.xhi, ld.ylo, ld.yhi,
+                           ld.zlo, ld.zhi, recordMeasurement);
   kg::detail::resetParticleForce(pd);
   wca->sum({.force = true, .energy = false, .virial = false}, samplingStream);
   fene->sum({.force = true, .energy = false, .virial = false}, samplingStream);
@@ -253,7 +333,8 @@ int main(int argc, char** argv){
   // of the starting configuration using the same machinery as later restarts.
   if(par.restartEvery > 0){
     try{
-      kg::writeLAMMPSDataRestart(deriveRestartFilename(par.dataFile, 1), 0, ld, pd);
+      kg::writeLAMMPSDataRestart(deriveRestartFilename(par.dataFile, 1), 0, ld, pd,
+                                 recordMeasurement);
     } catch(const std::exception& e){
       std::cerr << "Restart write error: " << e.what() << "\n";
       return 1;
@@ -269,6 +350,10 @@ int main(int argc, char** argv){
     integrator->forwardTime();
     if(step % par.ncorr == 0){
       queueStressSample();
+    }
+
+    if (molecular && step % par.molecularEvery == 0) {
+      molecular->sample(step, *pd, samplingStream);
     }
 
     if(par.thermoEvery>0 && step % par.thermoEvery == 0){
@@ -288,7 +373,8 @@ int main(int argc, char** argv){
     if(par.dumpEvery>0 && step % par.dumpEvery == 0){
       CudaSafeCall(cudaStreamSynchronize(samplingStream));
       // Append one trajectory frame for visualization or post-processing.
-      kg::appendLAMMPSDumpFrame(dump, step, ld, pd, ld.xlo, ld.xhi, ld.ylo, ld.yhi, ld.zlo, ld.zhi);
+      kg::appendLAMMPSDumpFrame(dump, step, ld, pd, ld.xlo, ld.xhi, ld.ylo, ld.yhi,
+                               ld.zlo, ld.zhi, recordMeasurement);
     }
 
     if(par.restartEvery>0 && step % par.restartEvery == 0){
@@ -300,7 +386,7 @@ int main(int argc, char** argv){
       std::string fn;
       try{
         fn = deriveRestartFilename(par.dataFile, which);
-        kg::writeLAMMPSDataRestart(fn, step, ld, pd);
+        kg::writeLAMMPSDataRestart(fn, step, ld, pd, recordMeasurement);
       } catch(const std::exception& e){
         std::cerr << "Restart write error: " << e.what() << "\n";
         return 1;
@@ -327,6 +413,19 @@ int main(int argc, char** argv){
 
   System::log<System::MESSAGE>("%s",
       kg::formatPerformanceSummary(loopSeconds, par.steps, ld.natoms, par.dt).c_str());
+  if (recordMeasurement) {
+    thermo.close();
+    gt.close();
+    if (!thermo || !gt) {
+      throw std::runtime_error("Cannot finish measurement thermo or stress output");
+    }
+  }
+  if (molecular) {
+    molecular->finish();
+  }
   System::log<System::MESSAGE>("[KG] Done");
   return 0;
+} catch (const std::exception& error) {
+  std::cerr << "KG measurement error: " << error.what() << "\n";
+  return 1;
 }

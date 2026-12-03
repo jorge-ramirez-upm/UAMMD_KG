@@ -8,6 +8,7 @@
 //   - filename-derivation rules tied to `.lammpsdat` inputs
 //   - help text and argument parsing
 
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -25,6 +26,9 @@ struct SimParams {
   int thermoEvery = 1000;
   int restartEvery = 10000;
   int ncorr = 1;
+  int molecularEvery = 0;
+  bool hasSeed = false;
+  uint32_t seed = 0;
 
   double dt = 0.01;
   double temperature = 1.0;
@@ -115,7 +119,7 @@ inline std::string deriveTaggedDataFilename(const std::string& dataFile,
   return detail::stripLammpsDatExtension(dataFile) + tag + ".lammpsdat";
 }
 
-inline void printHelpAndExit(const SimParams& dflt) {
+inline void printHelpAndExit(const SimParams& dflt, bool measurement = false) {
   std::cout
       << "Usage:\n"
       << "  ./kg_uammd -i input.lammpsdat [options]\n\n"
@@ -130,6 +134,8 @@ inline void printHelpAndExit(const SimParams& dflt) {
       << ")\n"
       << "  -d, --dump N        Dump interval (default: " << dflt.dumpEvery
       << ")\n"
+      << (measurement ? "      --molecular-every N  Compact star output every N steps (0 disables)\n"
+                        "      --seed N            Explicit GJ seed (0 through 4294967294)\n" : "")
       << "  -o, --thermo N      Thermo interval (default: "
       << dflt.thermoEvery << ")\n"
       << "  -r, --restart N     Restart interval (default: "
@@ -163,7 +169,7 @@ inline void printHelpAndExit(const SimParams& dflt) {
   std::exit(0);
 }
 
-inline SimParams parseArgs(int argc, char** argv) {
+inline SimParams parseArgs(int argc, char** argv, bool measurement = false) {
   // The parser stays intentionally small and explicit so the accepted flags are
   // easy to audit alongside the printed help text.
   SimParams p;
@@ -181,7 +187,25 @@ inline SimParams parseArgs(int argc, char** argv) {
       p.friction = std::stod(detail::getArg(i, argc, argv));
     else if (a == "-d" || a == "--dump")
       p.dumpEvery = std::stoi(detail::getArg(i, argc, argv));
-    else if (a == "-o" || a == "--thermo")
+    else if (a == "--molecular-every" && measurement) {
+      const auto value = detail::getArg(i, argc, argv);
+      size_t parsed = 0;
+      p.molecularEvery = std::stoi(value, &parsed);
+      if (parsed != value.size() || p.molecularEvery < 0) {
+        throw std::runtime_error("--molecular-every must be a nonnegative integer");
+      }
+    } else if (a == "--seed" && measurement) {
+      const auto value = detail::getArg(i, argc, argv);
+      if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::runtime_error("--seed must be an unsigned decimal integer");
+      }
+      const auto seed = std::stoull(value);
+      if (seed >= UINT32_MAX) {
+        throw std::runtime_error("--seed exceeds the supported GJ key range");
+      }
+      p.hasSeed = true;
+      p.seed = seed;
+    } else if (a == "-o" || a == "--thermo")
       p.thermoEvery = std::stoi(detail::getArg(i, argc, argv));
     else if (a == "-r" || a == "--restart")
       p.restartEvery = std::stoi(detail::getArg(i, argc, argv));
@@ -206,7 +230,7 @@ inline SimParams parseArgs(int argc, char** argv) {
     else if (a == "--check-pressure-stress")
       p.checkPressureStress = true;
     else if (a == "-h" || a == "--help")
-      printHelpAndExit(SimParams{});
+      printHelpAndExit(SimParams{}, measurement);
     else
       throw std::runtime_error("Unknown arg: " + a);
   }

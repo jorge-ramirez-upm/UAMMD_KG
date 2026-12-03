@@ -1,0 +1,190 @@
+"""Read a sealed KG molecular file and analyze one independent segment."""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import struct
+import sys
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+HEADER = struct.Struct('<8sIQIdII3dI')
+FOOTER = struct.Struct('<8sQQ')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest() if hasattr(
+            hashlib, 'file_digest') else legacy_digest(stream)
+
+
+def legacy_digest(stream):
+    result = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b''):
+        result.update(block)
+    return result.hexdigest()
+
+
+def read_segment(path):
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open('rb') as stream:
+        def unpack(layout):
+            layout = struct.Struct(layout) if isinstance(layout, str) else layout
+            data = stream.read(layout.size)
+            require(len(data) == layout.size, 'truncated molecular metadata')
+            return layout.unpack(data)
+
+        magic, version, steps, stride, dt, seed, explicit, lx, ly, lz, nstars = unpack(HEADER)
+        require(magic == b'KGMOL01\0' and version == 1, 'unknown molecular format')
+        require(stride > 0 and nstars > 0 and seed < 2**32-1 and explicit in (0, 1)
+                and np.isfinite([dt, lx, ly, lz]).all() and min(dt, lx, ly, lz) > 0,
+                'invalid molecular metadata')
+        stars, identities = [], set()
+        columns = 0
+        for _ in range(nstars):
+            molecule, branch, count = unpack('<III')
+            require(molecule > 0 and branch > 0 and count > 0, 'invalid star metadata')
+            arms = [unpack('<II') for _ in range(count)]
+            ids = {branch, *(terminal for terminal, _ in arms)}
+            require(len(ids) == count + 1 and not (ids & identities)
+                    and all(terminal > 0 and length > 0 for terminal, length in arms),
+                    'invalid or repeated arm identity')
+            identities.update(ids)
+            stars.append(dict(molecule=molecule, branch=branch, arms=arms, offset=columns))
+            columns += 1 + 10 * count
+        require([star['molecule'] for star in stars] ==
+                sorted({star['molecule'] for star in stars}), 'invalid molecule ordering')
+        offset = stream.tell()
+        count = steps // stride + 1
+        dtype = np.dtype([('step', '<u8'), ('time', '<f8'), ('values', '<f8', (columns,))])
+        require(size == offset + count*dtype.itemsize + FOOTER.size,
+                'truncated molecular segment or unexpected extra data')
+        stream.seek(-FOOTER.size, 2)
+        require(unpack(FOOTER) == (b'KGMEND1\0', steps, count), 'missing completion seal')
+
+    records = np.memmap(path, mode='r', dtype=dtype, offset=offset, shape=(count,))
+    for first in range(0, count, 4096):
+        chunk = records[first:first+4096]
+        expected = np.arange(first, first+len(chunk), dtype=np.uint64) * stride
+        require(np.array_equal(chunk['step'], expected)
+                and np.array_equal(chunk['time'], expected * dt), 'invalid step or time grid')
+        require(np.isfinite(chunk['values']).all(), 'nonfinite molecular values')
+        for star in stars:
+            rg2, arms = star_values(chunk, star)
+            require(np.all(rg2 >= 0) and np.all(arms[..., 3] >= 0)
+                    and np.allclose(arms[..., 3], np.sum(arms[..., :3]**2, axis=-1),
+                                    rtol=2e-14, atol=1e-14)
+                    and np.allclose(arms[..., :3], arms[..., 4:7]+arms[..., 7:10],
+                                    rtol=2e-14, atol=1e-14), 'inconsistent molecular geometry')
+    info = dict(steps=steps, cadence=stride, dt=dt, seed=seed, explicit=bool(explicit),
+                box=[lx, ly, lz], stars=stars, samples=count)
+    return info, records
+
+
+def star_values(records, star):
+    start = star['offset']
+    raw = records['values']
+    count = len(star['arms'])
+    return raw[:, start], raw[:, start+1:start+1+10*count].reshape(len(raw), count, 10)
+
+
+def r8a_geometry():
+    analysis = HERE.parents[2] / 'analysis'
+    if str(analysis) not in sys.path:
+        sys.path.insert(0, str(analysis))
+    return runpy.run_path(str(HERE.parent / 'GEOMETRY.txt'))
+
+
+def write_csv(path, rows):
+    iterator = iter(rows)
+    first = next(iterator)
+    with path.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=first)
+        writer.writeheader()
+        writer.writerow(first)
+        writer.writerows(iterator)
+
+
+def analyze(path, output):
+    info, records = read_segment(path)
+    geometry = r8a_geometry()
+    output.mkdir()
+    (output/'segment.json').write_text(json.dumps(
+        dict(info, source=str(path.resolve()), sha256=digest(path)), indent=2)+'\n')
+    times = records['time'].copy()
+    sizes, distributions, curves, crossings = [], [], [], []
+    for star in info['stars']:
+        molecule = star['molecule']
+        rg2, arms = star_values(records, star)
+        first, second = arms[..., 4:7], arms[..., 7:10]
+        norm = np.linalg.norm(first, axis=-1)*np.linalg.norm(second, axis=-1)
+        bend = np.full(norm.shape, np.nan)
+        np.divide(np.sum(first*second, axis=-1), norm, out=bend, where=norm > 0)
+        bend = np.clip(bend, -1, 1)
+        for label, squared in [('Rg', rg2), ('arm_extension', arms[..., 3])]:
+            length = np.sqrt(squared)
+            counts, edges = np.histogram(length, bins=40)
+            sizes.append(dict(star=molecule, observable=label, samples=squared.size,
+                              mean_sq=float(squared.mean()), rms=float(np.sqrt(squared.mean())),
+                              sd_length=float(length.std()),
+                              early_mean_sq=float(squared[:max(1, len(times)//4)].mean()),
+                              late_mean_sq=float(squared[-max(1, len(times)//4):].mean())))
+            distributions.extend(dict(star=molecule, observable=label, lower=lo, upper=hi,
+                                      count=int(count))
+                                 for lo, hi, count in zip(edges, edges[1:], counts))
+        for label, data, center in [
+            ('arm_vector', arms[..., :3], False), ('extension_squared', arms[..., 3], True),
+            ('first_chord', first, False), ('second_chord', second, False),
+            ('bend_cosine', bend, True),
+        ]:
+            # Exclude an undefined bending series as a whole; never fill its missing frames.
+            if label == 'bend_cosine':
+                data = data[:, np.isfinite(data).all(axis=0)]
+            for factor in (1, 2, 4):
+                time = times[::factor]
+                if factor > 1 and len(time) < 8:
+                    continue
+                sampled = data[::factor]
+                c = (geometry['autocorrelation'](sampled, center)
+                     if sampled.size and len(time) > 1 else np.full(len(time), np.nan))
+                tau, status = geometry['crossing'](time, c)
+                crossings.append(dict(star=molecule, observable=label, stride_factor=factor,
+                                      first_positive_lag=time[1] if len(time)>1 else None,
+                                      max_lag=time[-1], first_c=c[1] if len(time)>1 else None,
+                                      tau_1e=tau, status=status,
+                                      valid_arms=sampled.shape[1]))
+                if factor == 1:
+                    curves.append((molecule, label, c))
+    write_csv(output/'sizes.csv', sizes)
+    write_csv(output/'distributions.csv', distributions)
+    write_csv(output/'crossings.csv', crossings)
+    write_csv(output/'correlations.csv', (
+        dict(star=molecule, observable=label, lag=time, correlation=value,
+             origins=len(times)-index)
+        for molecule, label, c in curves for index, (time, value) in enumerate(zip(times, c))))
+    (output/'COMPLETE').touch()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('segment', type=Path)
+    parser.add_argument('--output', type=Path, help='New directory for independent segment analysis')
+    args = parser.parse_args()
+    if args.output:
+        analyze(args.segment, args.output)
+    else:
+        info, _ = read_segment(args.segment)
+        print(json.dumps(info, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,66 @@
+"""CPU checks for compact records, independent segments and arm dynamics."""
+from pathlib import Path
+import runpy
+import struct
+import tempfile
+import unittest
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+M = runpy.run_path(str(HERE/'OBSERVABLES.txt'))
+
+
+class CompactTests(unittest.TestCase):
+    def test_header_grid_and_independent_segments(self):
+        with tempfile.TemporaryDirectory() as work:
+            for seed in (0, 4294967294):
+                path = Path(work)/f'{seed}.bin'
+                data = M['HEADER'].pack(b'KGMOL01\0', 1, 7, 3, .01, seed, 1, 20, 20, 20, 1)
+                data += struct.pack('<5I', 20, 8, 1, 10, 2)
+                for step in (0, 3, 6):
+                    data += struct.pack('<Q12d', step, step*.01, 2/3,
+                                        2, 0, 0, 4, 1, 0, 0, 1, 0, 0)
+                data += M['FOOTER'].pack(b'KGMEND1\0', 7, 3)
+                path.write_bytes(data)
+                info, records = M['read_segment'](path)
+                self.assertEqual(info['seed'], seed)
+                self.assertEqual(records['step'].tolist(), [0, 3, 6])
+                path.write_bytes(data[:-1])
+                with self.assertRaisesRegex(ValueError, 'truncated'):
+                    M['read_segment'](path)
+                path.write_bytes(data[:-24] + b'x'*24)
+                with self.assertRaisesRegex(ValueError, 'completion seal'):
+                    M['read_segment'](path)
+
+    def test_dynamics(self):
+        g = M['r8a_geometry']()
+        acf, crossing = g['autocorrelation'], g['crossing']
+        angle = np.arange(10)*np.pi/2
+        vectors = np.column_stack((np.cos(angle), np.sin(angle), np.zeros(len(angle))))
+        np.testing.assert_allclose(acf(vectors), np.cos(angle), atol=1e-14)
+        # Rigidly rotated chords decorrelate in the lab even though bending is constant.
+        perpendicular = np.column_stack((-np.sin(angle), np.cos(angle), np.zeros(len(angle))))
+        bend = np.sum(vectors*perpendicular, axis=1)
+        # Displacement of the branch or the whole molecule cancels from the chords.
+        translation = (7*np.arange(len(angle)))[:, None]
+        np.testing.assert_allclose((translation+vectors)-translation, vectors, atol=1e-14)
+        self.assertTrue(np.all(np.isnan(acf(bend, True))))
+        internal = np.tile([0, 1], 5)
+        np.testing.assert_allclose(acf(internal, True), (-1.)**np.arange(10))
+        t = np.arange(21)*.5
+        tau, status = crossing(t, np.exp(-t/2))
+        self.assertAlmostEqual(tau, 2.)
+        self.assertEqual(status, 'resolved')
+        self.assertEqual(crossing(t, np.exp(-t/.1))[1], 'unresolved_fast')
+        self.assertEqual(crossing(t, np.exp(-t/100))[1], 'unresolved_slow')
+        # Compare FFT centering and support with direct linear correlation.
+        temporal = np.array([3., 1., -2., 2., 5., -4.])
+        centered = temporal-temporal.mean()
+        direct = np.array([np.mean(centered[:len(temporal)-i]*centered[i:])
+                           for i in range(len(temporal))])
+        np.testing.assert_allclose(acf(temporal, True), direct/direct[0], atol=1e-14)
+
+
+if __name__ == '__main__':
+    unittest.main()

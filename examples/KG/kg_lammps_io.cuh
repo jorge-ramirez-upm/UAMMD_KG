@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -359,7 +362,8 @@ inline std::string buildLAMMPSDumpFrame(
     double ylo,
     double yhi,
     double zlo,
-    double zhi) {
+    double zhi,
+    bool measurement = false) {
   using namespace uammd;
 
   // Particle positions are stored in UAMMD's centered box convention, so we
@@ -371,6 +375,7 @@ inline std::string buildLAMMPSDumpFrame(
   auto pos = pd->getPos(access::cpu, access::read);
   auto vel = pd->getVel(access::cpu, access::read);
 
+  const int* indices = measurement ? pd->getIdOrderedIndices(access::cpu) : nullptr;
   std::ostringstream out;
   out << "ITEM: TIMESTEP\n" << step << "\n";
   out << "ITEM: NUMBER OF ATOMS\n" << ld.natoms << "\n";
@@ -383,8 +388,8 @@ inline std::string buildLAMMPSDumpFrame(
   for (int i = 0; i < ld.natoms; i++) {
     const int id = i + 1;
     const int typ = (i < static_cast<int>(ld.type.size())) ? ld.type[i] : 1;
-    const auto r = pos[i];
-    const auto v = vel[i];
+    const auto r = pos[indices ? indices[i] : i];
+    const auto v = vel[indices ? indices[i] : i];
     out << id << " " << typ << " " << (r.x + xshift) << " " << (r.y + yshift)
         << " " << (r.z + zshift) << " "
         << v.x << " " << v.y << " " << v.z << "\n";
@@ -402,8 +407,9 @@ inline void appendLAMMPSDumpFrame(
     double ylo,
     double yhi,
     double zlo,
-    double zhi) {
-  out.write(buildLAMMPSDumpFrame(step, ld, pd, xlo, xhi, ylo, yhi, zlo, zhi));
+    double zhi,
+    bool measurement = false) {
+  out.write(buildLAMMPSDumpFrame(step, ld, pd, xlo, xhi, ylo, yhi, zlo, zhi, measurement));
 }
 
 inline void writeLAMMPSDataSnapshot(
@@ -411,7 +417,8 @@ inline void writeLAMMPSDataSnapshot(
     int step,
     const LammpsData& ld,
     std::shared_ptr<uammd::ParticleData> pd,
-    const std::string& producerTag) {
+    const std::string& producerTag,
+    bool measurement = false) {
   using namespace uammd;
 
   // Restart files preserve the original LAMMPS-style box bounds and 1-based
@@ -423,10 +430,15 @@ inline void writeLAMMPSDataSnapshot(
   auto pos = pd->getPos(access::cpu, access::read);
   auto vel = pd->getVel(access::cpu, access::read);
 
-  std::ofstream out(filename);
+  const std::string destination = measurement ? filename + ".partial" : filename;
+  std::ofstream out(destination);
   if (!out)
     throw std::runtime_error("Cannot write restart file: " + filename);
 
+  const int* indices = measurement ? pd->getIdOrderedIndices(access::cpu) : nullptr;
+  if (measurement) {
+    out << std::setprecision(std::numeric_limits<double>::max_digits10);
+  }
   out << "LAMMPS data file written by " << producerTag << ", step " << step
       << "\n\n";
   out << ld.natoms << " atoms\n";
@@ -449,7 +461,7 @@ inline void writeLAMMPSDataSnapshot(
     const int id = i + 1;
     const int mol = (i < static_cast<int>(ld.mol.size())) ? ld.mol[i] : 1;
     const int typ = (i < static_cast<int>(ld.type.size())) ? ld.type[i] : 1;
-    const auto r = pos[i];
+    const auto r = pos[indices ? indices[i] : i];
     out << id << " " << mol << " " << typ << " " << (r.x + xshift) << " "
         << (r.y + yshift) << " " << (r.z + zshift) << "\n";
   }
@@ -458,7 +470,7 @@ inline void writeLAMMPSDataSnapshot(
   out << "Velocities\n\n";
   for (int i = 0; i < ld.natoms; i++) {
     const int id = i + 1;
-    const auto v = vel[i];
+    const auto v = vel[indices ? indices[i] : i];
     out << id << " " << v.x << " " << v.y << " " << v.z << "\n";
   }
   out << "\n";
@@ -471,14 +483,21 @@ inline void writeLAMMPSDataSnapshot(
     out << id << " 1 " << ai << " " << aj << "\n";
   }
   out << "\n";
+  if (measurement) {
+    out.close();
+    if (!out || std::rename(destination.c_str(), filename.c_str()) != 0) {
+      throw std::runtime_error("Cannot publish measurement snapshot: " + filename);
+    }
+  }
 }
 
 inline void writeLAMMPSDataRestart(
     const std::string& filename,
     int step,
     const LammpsData& ld,
-    std::shared_ptr<uammd::ParticleData> pd) {
-  writeLAMMPSDataSnapshot(filename, step, ld, pd, "kg_uammd");
+    std::shared_ptr<uammd::ParticleData> pd,
+    bool measurement = false) {
+  writeLAMMPSDataSnapshot(filename, step, ld, pd, "kg_uammd", measurement);
 }
 
 } // namespace kg

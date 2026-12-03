@@ -1,0 +1,266 @@
+"""Manually run, verify or benchmark independent KG measurement segments on titan."""
+import argparse
+import gzip
+import json
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import time
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[4]
+M = runpy.run_path(str(HERE/'OBSERVABLES.txt'))
+digest, require = M['digest'], M['require']
+DEFAULT_INPUT = (REPO/'data/analysis/dynamics/dilute_star_reference/pilots'
+                 /'F04_N010_O020/equilibrate/attempt-00001/state.e1.lammpsdat')
+
+
+def save(path, data):
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, indent=2)+'\n')
+    temporary.replace(path)
+
+
+def capture(*command):
+    return subprocess.check_output(command, cwd=REPO, text=True).strip()
+
+
+def measurement(binary, source, root, label, *, seed, steps, dump, molecular, thermo, restart):
+    where = root/label
+    where.mkdir()
+    original_sha = digest(source)
+    receipt = source.parent/'complete.json'
+    if receipt.is_file():
+        parent = json.loads(receipt.read_text())
+        if source.name == 'state.e1.lammpsdat':
+            require(parent['validation']['sha256'] == original_sha, 'accepted E1 input hash differs')
+        elif source.name in parent.get('sha256', {}):
+            require(parent['sha256'][source.name] == original_sha, 'parent snapshot hash differs')
+    shutil.copyfile(source, where/'input.lammpsdat')
+    require(digest(where/'input.lammpsdat') == original_sha, 'copied input hash differs')
+    command = [str(binary), '--input', 'input.lammpsdat', '--steps', str(steps),
+               '--dt', '0.01', '--temperature', '1', '--friction', '0.5',
+               '--fene-k', '30', '--fene-r0', '1.5', '--epsilon', '1', '--sigma', '1',
+               '--skin', '0.4', '--ncorr', '1', '--dump-gz', '--dump', str(dump),
+               '--thermo', str(thermo), '--restart', str(restart),
+               '--molecular-every', str(molecular), '--seed', str(seed)]
+    provenance = dict(argv=command, command=shlex.join(command), cwd=str(where),
+                      repo_sha=capture('git', 'rev-parse', 'HEAD'),
+                      input=str(source), input_sha256=original_sha,
+                      executable_sha256=digest(binary))
+    if receipt.is_file():
+        provenance['parent_receipt_sha256'] = digest(receipt)
+    build = binary.parent/'build_provenance.txt'
+    if build.is_file():
+        provenance['build_log_sha256'] = digest(build)
+    save(where/'command.json', provenance)
+    start = time.monotonic()
+    try:
+        with (where/'driver.log').open('w') as stream:
+            subprocess.run(command, cwd=where, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        wall = time.monotonic()-start
+        log = (where/'driver.log').read_text()
+        timing = re.search(r'Loop time of ([\d.eE+-]+)', log)
+        require(timing and '[KG] Done' in log, 'missing normal driver completion')
+        meta = json.loads((where/'input.measurement.json').read_text())
+        require(meta['effective_seed'] == seed and meta['explicit_seed']
+                and meta['steps'] == steps and meta['dt'] == .01
+                and [meta[key] for key in ('dump_every','molecular_every','thermo_every',
+                                           'restart_every')] == [dump, molecular, thermo, restart],
+                'driver cadence or seed metadata mismatch')
+        thermo_steps = [int(line.split()[0]) for line in
+                        (where/'input.thermo').read_text().splitlines()[1:]]
+        require(thermo_steps == (list(range(0, steps+1, thermo)) if thermo else [0]),
+                'unexpected thermo grid')
+        for slot in (1, 2):
+            snapshot = where/f'input.restart{slot}.lammpsdat'
+            indices = range(slot-1, steps//restart+1, 2) if restart else ()
+            last = indices[-1]*restart if indices else None
+            if last is None:
+                require(not snapshot.exists(), 'unexpected restart snapshot')
+            else:
+                with snapshot.open() as stream:
+                    require(stream.readline().strip().endswith(f', step {last}'),
+                            'restart has unexpected step')
+        compact = where/'input.molecular.bin'
+        if molecular:
+            info, _ = M['read_segment'](compact)
+            require(info['seed'] == seed and info['cadence'] == molecular
+                    and info['steps'] == steps and info['dt'] == .01,
+                    'compact header differs from the run')
+        full_bytes = (where/'input.lammpstrj.gz').stat().st_size
+        require(digest(source) == original_sha and digest(binary) == provenance['executable_sha256'],
+                'input or executable changed during measurement')
+        results = dict(seed=seed, steps=steps, loop_s=float(timing[1]), wall_s=wall,
+                       full_bytes=full_bytes, compact_bytes=compact.stat().st_size if molecular else 0,
+                       full_samples=1+steps//dump if dump else 1,
+                       compact_samples=1+steps//molecular if molecular else 0,
+                       dump_every=dump, molecular_every=molecular)
+        for tag in ('full', 'compact'):
+            results[f'{tag}_samples_per_loop_s'] = results[f'{tag}_samples'] / results['loop_s']
+        outputs = {path.name: digest(path) for path in sorted(where.iterdir()) if path.is_file()}
+        save(where/'complete.json', dict(results, sha256=outputs))
+        return where, results
+    except (Exception, KeyboardInterrupt) as error:
+        save(where/'failed.json', dict(error=str(error), wall_s=time.monotonic()-start))
+        raise
+
+
+def compare_dump(where, dump_every):
+    pilot = runpy.run_path(str(HERE.parent/'r8b_pilot/ANALYZE.txt'))
+    parse, geometry = pilot['C']['parse_lammps_data'], pilot['G']
+    data = parse(where/'input.lammpsdat')
+    info, records = M['read_segment'](where/'input.molecular.bin')
+    atoms = [(i, *data['atoms'][i]) for i in sorted(data['atoms'])]
+    stars = info['stars']
+    lengths = {length for star in stars for _, length in star['arms']}
+    degrees = {len(star['arms']) for star in stars}
+    require(len(lengths) == len(degrees) == 1, 'dump cross-check expects homogeneous stars')
+    n, f = lengths.pop(), degrees.pop()
+    molecule, branch, arms = geometry['architecture'](atoms, data['bonds'], f, n)
+    box = np.array(info['box'])
+    order = np.argsort(arms[..., -1], axis=1)
+    arms = arms[np.arange(len(arms))[:, None], order]
+    require(list(molecule) == [star['molecule'] for star in stars]
+            and list(branch+1) == [star['branch'] for star in stars]
+            and (arms[..., -1]+1).tolist() ==
+            [[end for end, _ in star['arms']] for star in stars], 'star or arm identity mismatch')
+    worst = dict(vector=0., squared=0., rg2=0.)
+    matched = 0
+    for step, coordinates in pilot['dump_frames'](
+            where/'input.lammpstrj.gz', data, info['steps'], dump_every):
+        if step % info['cadence']:
+            continue
+        index = step//info['cadence']
+        rg2, arm2, _, vectors, _, _ = geometry['dimensions'](coordinates, branch, arms, box)
+        increments = geometry['image'](np.diff(coordinates[arms], axis=2), box)
+        first = increments[:, :, :n//2].sum(axis=2)
+        second = increments[:, :, n//2:].sum(axis=2)
+        for i, star in enumerate(stars):
+            actual_rg2, actual = M['star_values'](records[index:index+1], star)
+            observed = actual[0]
+            vector_error = max(np.max(np.abs(observed[:, cols]-value[i]))
+                               for cols, value in [(slice(0,3), vectors),
+                                                   (slice(4,7), first), (slice(7,10), second)])
+            squared_error = float(np.max(np.abs(arm2[i]-observed[:, 3])))
+            rg_error = float(abs(rg2[i]-actual_rg2[0]))
+            # Legacy text positions have six significant digits.
+            coordinate_scale = max(1., float(np.max(np.abs(coordinates))))
+            vector_tol = 3e-5*coordinate_scale
+            square_tol = vector_tol*(3+4*np.max(np.abs(vectors)))
+            require(vector_error <= vector_tol and squared_error <= square_tol
+                    and rg_error <= square_tol, f'compact geometry differs at step {step}')
+            worst['vector'] = max(worst['vector'], float(vector_error))
+            worst['squared'] = max(worst['squared'], squared_error)
+            worst['rg2'] = max(worst['rg2'], rg_error)
+        matched += 1
+    require(matched > 1, 'no common positive-lag samples')
+    return dict(matched_frames=matched, max_absolute_error=worst)
+
+
+def verify(binary, source, root):
+    common = dict(steps=1200, dump=75, molecular=10, thermo=120, restart=1200, seed=11001)
+    one, _ = measurement(binary, source, root, 'same_seed_a', **common)
+    two, _ = measurement(binary, source, root, 'same_seed_b', **common)
+    other, _ = measurement(binary, source, root, 'different_seed', **dict(common, seed=11002))
+    off, _ = measurement(binary, source, root, 'no_observer', **dict(common, molecular=0))
+    def trajectory(where):
+        with gzip.open(where/'input.lammpstrj.gz', 'rb') as stream:
+            return stream.read()
+    same = trajectory(one)
+    require(same == trajectory(two) and
+            digest(one/'input.molecular.bin') == digest(two/'input.molecular.bin'),
+            'same seed is not byte reproducible on this build/device')
+    require(same != trajectory(other), 'different key produced the same text trajectory')
+    require(same == trajectory(off) and
+            digest(one/'input.restart2.lammpsdat') == digest(off/'input.restart2.lammpsdat'),
+            'observed versus unobserved trajectory differs')
+    comparison = compare_dump(one, common['dump'])
+    continued, _ = measurement(binary, one/'input.restart2.lammpsdat', root, 'fresh_segment',
+                               **dict(common, seed=11003, steps=200, restart=200))
+    old_info, _ = M['read_segment'](one/'input.molecular.bin')
+    new_info, new = M['read_segment'](continued/'input.molecular.bin')
+    require(old_info['seed'] != new_info['seed'] and new['step'][0] == 0,
+            'independent segment did not reset its stream and grid')
+    save(root/'verification.json', dict(comparison, same_seed=True, different_seed=True,
+                                       observer_trajectory_agreement=True, manual_restart=True))
+
+
+def status(root):
+    if not root.is_dir():
+        print(f'{root}: output directory has not been created')
+        return
+    for where in sorted(path for path in root.iterdir() if path.is_dir()):
+        completion = where/'complete.json'
+        failure = where/'failed.json'
+        if completion.is_file():
+            marker = json.loads(completion.read_text())
+            print(f"{where.name}: complete ({marker['steps']} steps, "
+                  f"{marker['wall_s']:.3f} s wall)")
+        elif failure.is_file():
+            print(f"{where.name}: failed ({json.loads(failure.read_text())['error']})")
+        else:
+            print(f"{where.name}: active or interrupted; inspect {where/'driver.log'}")
+    for marker in ('verification.json', 'benchmark.csv'):
+        if (root/marker).is_file():
+            print(root/marker)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=['verify', 'benchmark', 'measure', 'status'])
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--input', type=Path, default=DEFAULT_INPUT)
+    parser.add_argument('--steps', type=int)
+    parser.add_argument('--every', type=int)
+    parser.add_argument('--seed', type=int)
+    parser.add_argument('--dump', type=int, default=0)
+    parser.add_argument('--thermo', type=int, default=1000)
+    parser.add_argument('--restart', type=int)
+    args = parser.parse_args()
+    root = args.output.resolve()
+    if args.mode == 'status':
+        status(root)
+        return
+    if args.binary is None:
+        parser.error('--binary is required')
+    binary, source = args.binary.resolve(strict=True), args.input.resolve(strict=True)
+    if args.mode == 'measure' and (not args.steps or not args.every or args.seed is None
+                                  or args.steps < 1 or args.every < 1
+                                  or not 0 <= args.seed < 2**32-1):
+        parser.error('measure needs positive --steps and --every and a supported --seed')
+    if args.mode == 'measure' and (args.every > args.steps or min(
+            args.dump, args.thermo, args.restart if args.restart is not None else 0) < 0):
+        parser.error('measure needs at least one positive lag and nonnegative output cadences')
+    root.mkdir()
+    if args.mode == 'verify':
+        verify(binary, source, root)
+    elif args.mode == 'benchmark':
+        every = args.every if args.every is not None else 100
+        steps = args.steps if args.steps is not None else 20000
+        require(0 < every <= steps, 'benchmark needs sampled positive steps')
+        rows = []
+        for label, (dump, molecular) in {'A_full': (every, 0), 'B_compact': (0, every),
+                                         'C_no_periodic': (0, 0)}.items():
+            _, result = measurement(binary, source, root, label, dump=dump, molecular=molecular,
+                                    steps=steps, seed=11001, thermo=1000, restart=0)
+            rows.append(dict(mode=label, **result))
+        baseline = rows[-1]['loop_s']
+        for row in rows:
+            row['extra_loop_s_vs_C'] = row['loop_s']-baseline
+            row['extra_loop_pct_vs_C'] = 100*(row['loop_s']/baseline-1)
+        M['write_csv'](root/'benchmark.csv', rows)
+    else:
+        measurement(binary, source, root, 'segment', seed=args.seed, steps=args.steps,
+                    dump=args.dump, molecular=args.every, thermo=args.thermo,
+                    restart=args.steps if args.restart is None else args.restart)
+
+
+if __name__ == '__main__':
+    main()
