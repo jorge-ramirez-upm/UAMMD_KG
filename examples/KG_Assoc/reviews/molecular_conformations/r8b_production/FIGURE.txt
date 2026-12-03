@@ -1,0 +1,181 @@
+"""Regenerate the two products with python3 SCRIPT.py beside the figure."""
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+MODE = None  # The figures command assigns the observable group.
+HERE = Path(__file__).resolve().parent
+FORMATS = ('pdf','png')
+DPI = 180
+FONT = 9
+PRIMARY_TIMES = ('arm_vector','extension_squared','bend_cosine')
+SIZES = ('rg_rms','arm_rms')
+PALETTE = plt.get_cmap('tab10')
+
+
+def read(name):
+    with (HERE.parent/(name+'.csv')).open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def style(case):
+    arch,level = case.rsplit('_',1)
+    index = ['F03_N010','F04_N010','F06_N010','F04_N020','F04_N040'].index(arch)
+    return dict(color=PALETTE(index),linestyle='-' if level=='O020' else '--')
+
+
+def lines(ax, records, name, x, y, show_replica=True):
+    groups = {}
+    for row in records:
+        if row.get('observable',name)==name:
+            groups.setdefault((row['case'],row['replica']),[]).append(row)
+    for (case,rep), values in sorted(groups.items()):
+        xx = [float(r[x]) for r in values]
+        yy = [float(r[y]) if r[y] else np.nan for r in values]
+        ax.plot(xx,yy,**style(case), alpha={'r001':.9,'r002':.6,'r003':.35}[rep],
+                label=f'{case} {rep}' if show_replica else None)
+
+
+def stationarity():
+    fig,axes = plt.subplots(2,3,figsize=(13,6),layout='constrained')
+    equilibrated = read('equilibration_blocks')
+    data = read('blocks')
+    for axis, key, label in zip(axes.flat,('rg_rms','rg_rms','arm_rms','rg_rms','arm_rms','asphericity'),
+                               ('E1 RMS Rg (σ)','Extension RMS Rg (σ)','E1 RMS arm (σ)',
+                                'Measurement RMS Rg (σ)','Measurement RMS arm (σ)','Asphericity')):
+        title = label.split()[0]
+        if title=='E1':
+            values = [r for r in equilibrated if r['stage']=='E1']
+        elif title=='Extension':
+            values = [r for r in equilibrated if r['stage']=='accepted_extension']
+            if not values:
+                axis.text(.5,.5,'No accepted extension selected',transform=axis.transAxes,ha='center')
+        else:
+            values = data
+        lines(axis,values,key,'block',key)
+        axis.set(xlabel='Consecutive block',ylabel=label,xticks=sorted({int(r['block']) for r in values}))
+    handles, labels = axes[1,0].get_legend_handles_labels()
+    axes[0,2].legend(handles, labels, fontsize=6, ncol=2)
+    return fig
+
+
+def molecular_sizes():
+    fig,axes = plt.subplots(2,2,figsize=(11,7),layout='constrained')
+    dist = read('distributions')
+    for idx, observable in enumerate(('Rg','arm_extension')):
+        ax = axes[0,idx]
+        for case,rep in sorted({(r['case'],r['replica']) for r in dist}):
+            group = [r for r in dist if (r['case'],r['replica'],r['observable'])==(case,rep,observable)]
+            boundaries = [float(group[0]['lower']),*(float(r['upper']) for r in group)]
+            counts = np.asarray([int(r['count']) for r in group])
+            ax.stairs(counts/(counts.sum()*np.diff(boundaries)),boundaries,**style(case), alpha=.45)
+        ax.set(xlabel=observable.replace('_',' ')+' (σ)',ylabel='Probability density')
+    summary = read('system_summary')
+    for idx,name in enumerate(SIZES):
+        estimate_panel(axes[1,idx],summary,name)
+        axes[1,idx].set_ylabel(('RMS Rg','RMS arm extension')[idx]+' (σ)')
+    return fig
+
+
+def arm_relaxation():
+    fig, axes = plt.subplots(2,3,figsize=(13,7),layout='constrained')
+    data = read('plot_curves')
+    for group, panels in zip(('N010','long'),axes):
+        subset = [r for r in data if ('N010' in r['case'])==(group=='N010') and
+                  float(r['lag'])>0]
+        for ax, title in zip(panels,PRIMARY_TIMES):
+            if subset:
+                lines(ax,subset,title,'lag','correlation')
+                ax.set_xscale('log')
+            ax.axhline(1/np.e,color='.45',lw=.8)
+            ax.axhline(0,color='.7',lw=.6)
+            ax.set(xlabel='Lag (τ)',ylabel='Signed correlation',title=title.replace('_',' '))
+        if subset:
+            panels[0].legend(fontsize=5,ncol=2)
+    return fig
+
+
+def box_comparison():
+    fig, axes = plt.subplots(2,3,figsize=(12,7),layout='constrained')
+    data = read('box_comparison')
+    for ax,observable in zip(axes.flat,(*SIZES,*PRIMARY_TIMES)):
+        rows = [r for r in data if r['observable']==observable]
+        margin = float(rows[0]['equivalence_factor'])
+        ax.axhspan(1/margin,margin,color='.92')
+        ax.axhline(1,color='.5',lw=.8)
+        for x,r in enumerate(rows):
+            if r['ratio']:
+                interval_point(ax,x,r,'ratio','ratio_lo90','ratio_hi90',
+                               'C0' if r['status']=='equivalent' else 'C1')
+        ax.set(title=observable.replace('_',' '),ylabel='O010 / O020',
+               xticks=range(len(rows)),xticklabels=[r['architecture'] for r in rows])
+        ax.tick_params(axis='x',labelrotation=45)
+    axes.flat[-1].set_visible(False)
+    return fig
+
+
+def interval_point(ax,x,row,key,lo,hi,color):
+    value = float(row[key])
+    error = [[value-float(row[lo])],[float(row[hi])-value]] if row[lo] and row[hi] else None
+    ax.errorbar(x,value,yerr=error,fmt='o',ms=4,color=color,capsize=2)
+
+
+def estimate_panel(ax, data, name, per_box=()):
+    group = [r for r in data if r['observable']==name]
+    for index,row in enumerate(group):
+        if row['mean']:
+            interval_point(ax,index,row,'mean','lo95','hi95',
+                           'C0' if row['qualified_for_box_test']=='True' else 'C1')
+        for r in per_box:
+            if r['case']==row['case'] and r['observable']==name and r['bound_tau']:
+                ax.scatter(index,float(r['bound_tau']),marker='v' if r['quality']=='unresolved_fast'
+                           else '^',facecolors='none',edgecolors='.35',s=30)
+    ax.set(xticks=range(len(group)),xticklabels=[row['case'] for row in group])
+    ax.tick_params(axis='x',labelrotation=55)
+
+
+def architecture_relaxation():
+    fig, axes = plt.subplots(1,3,figsize=(12,4),layout='constrained')
+    summary,per_box = read('system_summary'), read('per_box')
+    for ax,name in zip(axes,PRIMARY_TIMES):
+        estimate_panel(ax,summary,name,per_box)
+        ax.set(ylabel='1/e time or bound (τ)',title=name.replace('_',' '))
+        if any(r['observable']==name and r['mean'] and
+               (not r['lo95'] or float(r['lo95'])>0) for r in summary):
+            # Keep linear axes when an interval crosses zero.
+            if all(not r['lo95'] or float(r['lo95'])>0 for r in summary if r['observable']==name):
+                ax.set_yscale('log')
+    return fig
+
+
+def overlap():
+    data = read('overlap')
+    fig, ax = plt.subplots(figsize=(11,5),layout='constrained')
+    for index,row in enumerate(data):
+        ax.scatter(index,float(row['finite_concentration_overlap']),marker='+',color='.45',
+                   label='Finite-concentration indicator' if index==0 else None)
+        if row['dilute_overlap_ratio']:
+            interval_point(ax,index,row,'dilute_overlap_ratio','dilute_overlap_lo95',
+                           'dilute_overlap_hi95','C0' if row['dilute_status']=='qualified' else 'C1')
+    ax.axhline(1,lw=.6,color='.6')
+    ax.set(xlabel='Original simulated condition',ylabel='Geometric overlap ratio',
+           xticks=range(len(data)),xticklabels=[r['system'] for r in data])
+    ax.tick_params(axis='x',labelrotation=85)
+    ax.legend()
+    return fig
+
+
+def main():
+    plt.rcParams.update({'font.size':FONT})
+    figure = {'stationarity':stationarity,'molecular_sizes':molecular_sizes,
+              'arm_relaxation':arm_relaxation,'box_comparison':box_comparison,
+              'architecture_relaxation':architecture_relaxation,'overlap':overlap}[MODE]()
+    for extension in FORMATS:
+        figure.savefig(HERE/f'{Path(__file__).stem}.{extension}',dpi=DPI)
+
+
+if __name__=='__main__':
+    main()

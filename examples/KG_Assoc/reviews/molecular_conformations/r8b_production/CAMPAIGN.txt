@@ -1,0 +1,436 @@
+"""R8b.2 manual, history-at-a-time dilute-star campaign."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import subprocess
+import time
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+P = runpy.run_path(str(HERE.parent/'r8b_pilot/PILOT.txt'))
+O = runpy.run_path(str(HERE.parent/'r8b_observer/OBSERVABLES.txt'))
+A = runpy.run_path(str(HERE.parent/'r8b_pilot/ANALYZE.txt'))
+REPO, DATA = P['REPO'], P['DATA']
+ROOT = DATA/'analysis/dynamics/dilute_star_reference'
+PRODUCTION = ROOT/'production'
+BUILD = ROOT/'r8b_production_build'
+read, write, digest, need, git = (P[k] for k in ('read_json','atomic_json','digest','need','git'))
+rows = P['R']['table']
+fresh_attempt = P['R']['R7']['fresh_attempt']
+SETTINGS = read(HERE/'settings.json')
+REPLICAS = ('r001', 'r002', 'r003')
+PHYSICS = ['--temperature','1','--friction','0.5','--sigma','1','--epsilon','1',
+           '--fene-k','30','--fene-r0','1.5','--skin','0.4']
+SRC = ('src','examples/KG','examples/KG_Assoc/kg_assoc_star_equilibrate.cu',
+       'examples/KG_Assoc/kg_assoc_star_topology.cuh','examples/KG_Assoc/BulkStars')
+GJ = 'kg_uammd'
+E1 = 'kg_assoc_star_equilibrate'
+
+
+def cases():
+    result = {}
+    for index, row in enumerate(r for r in rows(P['MATRIX']) if r['omega_target']=='0.02'):
+        name = f"F{int(row['f']):02d}_N{int(row['N']):03d}"
+        result[name+'_O020'] = dict(row, index=2*index)
+        # One-star volume doubles at the same proxy radius and bead density.
+        polymer = int(row['polymer_beads'])
+        rho_p = format(float(row['rhopoly_argument'])/2, '.12g')
+        solvent = math.floor(polymer*(.85/float(rho_p)-1) + .5)
+        side = 2*float(format(((polymer+solvent)/.85)**(1/3)/2, '.6g'))
+        result[name+'_O010'] = dict(row, index=2*index+1, omega_target='0.01',
+            rhopoly_argument=rho_p, solvent_beads=str(solvent), total_beads=str(polymer+solvent),
+            written_box_side=str(side), written_rhopoly=str(polymer/side**3))
+    return result
+
+
+def source_tree():
+    need(not git('status','--porcelain','--untracked-files=no','--',*SRC), 'native sources have edits')
+    return P['source_tree']()
+
+
+def hashes(where):
+    return {f.name: digest(f) for f in sorted(where.iterdir()) if f.is_file()}
+
+
+@contextmanager
+def lock(where):
+    need(where.resolve()==where, f'redirected output: {where}')
+    where.mkdir(parents=True, exist_ok=True)
+    with (where/'.lock').open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def command(argv, where, identity):
+    argv = list(map(str, argv))
+    import shlex
+    write(where/'command.json', dict(identity, argv=argv, shell_command=shlex.join(argv),
+          cwd=str(where), host=socket.gethostname(), git_sha=git('rev-parse','HEAD'),
+          executable_sha256=digest(Path(argv[0])),
+          gpu_environment={k: os.environ[k] for k in ('CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER')
+                           if k in os.environ}))
+    start = time.monotonic()
+    try:
+        with (where/'stdout.log').open('x') as out, (where/'stderr.log').open('x') as err:
+            result = subprocess.run(argv, cwd=where, stdout=out, stderr=err)
+        write(where/'exit.json', dict(exit_code=result.returncode, wall_seconds=time.monotonic()-start))
+        result.check_returncode()
+    except KeyboardInterrupt:
+        write(where/'exit.json', dict(exit_code=130, wall_seconds=time.monotonic()-start))
+        raise
+
+
+def build():
+    with lock(BUILD):
+        tree = source_tree()
+        for folder in sorted(BUILD.glob('attempt-*'), reverse=True):
+            if (folder/'complete.json').is_file():
+                rec = read(folder/'complete.json')
+                if rec['source_tree']==tree:
+                    verify(folder, rec)
+                    write(BUILD/'current.json', dict(directory=folder.name, receipt=digest(folder/'complete.json')))
+                    print(folder)
+                    return
+        where = fresh_attempt(BUILD)
+        kg, assoc = REPO/'examples/KG', REPO/'examples/KG_Assoc'
+        nvcc, cxx = P['NVCC'], P['CXX']
+        flags = [nvcc, f'-ccbin={cxx}', '-std=c++14', '--extended-lambda','-arch=sm_61','-O3',
+                 '-DMAXLOGLEVEL=5', f'-I{REPO}/src', f'-I{REPO}/src/third_party']
+        compiler = {str(c): subprocess.check_output([c,'--version'],text=True) for c in (nvcc,cxx)}
+        files = {path: digest(REPO/path) for path in git('ls-files','--',*SRC).splitlines()
+                 if (REPO/path).is_file()}
+        source_sha = hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()
+        binaries = {}
+        for name, argv in {'Bulk':[cxx,'-O3',assoc/'BulkStars/main.cpp'],
+                           E1:[*flags,assoc/'kg_assoc_star_equilibrate.cu','-lz'],
+                           GJ:[*flags,kg/'kg_uammd.cu',kg/'correlator.cpp','-lz']}.items():
+            sub = where/(name+'_compile')
+            sub.mkdir()
+            command([*argv,'-o',where/name], sub, dict(source_sha256=source_sha))
+            binaries[name] = digest(where/name)
+        need(source_tree()==tree and all(digest(REPO/p)==v for p,v in files.items()),
+             'native source changed during build')
+        write(where/'complete.json', dict(git_sha=git('rev-parse','HEAD'), source_tree=tree,
+              source_sha256=source_sha, source_files=files, compiler=compiler, outputs=binaries))
+        write(BUILD/'current.json', dict(directory=where.name, receipt=digest(where/'complete.json')))
+        print(where)
+
+
+def verify(where, receipt):
+    for name, sha in receipt['outputs'].items():
+        need(digest(where/name)==sha, f'output hash differs: {where/name}')
+
+
+def built():
+    current = read(BUILD/'current.json')
+    where = BUILD/current['directory']
+    marker = where/'complete.json'
+    need(digest(marker)==current['receipt'], 'build receipt hash differs')
+    receipt = read(marker)
+    need(receipt['source_tree']==source_tree(), 'build source differs, use build')
+    verify(where,receipt)
+    return where, receipt
+
+
+def history(case, rep):
+    need(case in cases() and rep in REPLICAS, 'unknown architecture, volume or replica')
+    return PRODUCTION/case/rep
+
+
+def parent_record(base, name, stages):
+    need(name, 'choose --parent from status')
+    relative = Path(name)
+    path = (base/relative).resolve()
+    need(not relative.is_absolute() and path.is_relative_to(base) and path == base/relative,
+         'parent must be a relative, nonredirected path in this history')
+    marker = path/'complete.json'
+    rec = read(marker)
+    need(rec['stage'] in stages and rec['case']==base.parent.name and rec['replica']==base.name,
+         'parent stage or history differs')
+    state = path/rec['configuration']
+    need(digest(state)==rec['outputs'][state.name], 'parent snapshot hash differs')
+    return path, rec, state
+
+
+def prepare_snapshot(path, case, parent=None):
+    info = P['validate'](path, case, parent)
+    model = P['C']['parse_lammps_data'](path)
+    coordinates = np.array([model['positions'][i] for i in sorted(model['atoms'])])
+    atoms = [(i,*model['atoms'][i]) for i in sorted(model['atoms'])]
+    _, branch, arms = P['G']['architecture'](atoms,model['bonds'],int(case['f']),int(case['N']))
+    box = np.array(info['box'])
+    increments = P['G']['image'](np.diff(coordinates[arms],axis=2),box)
+    maximum = float(np.linalg.norm(increments,axis=-1).max())
+    need(0 < float(np.linalg.norm(increments,axis=-1).min()) and maximum < 1.5,
+         'invalid permanent bond lengths')
+    if parent is None:
+        need(np.allclose(np.linalg.norm(increments,axis=-1), .97, rtol=0, atol=1e-4),
+             'generated bond lengths differ from Bulk target')
+    path_vectors = np.cumsum(increments,axis=2)
+    polymer = np.vstack((np.zeros((1,3)),path_vectors.reshape(-1,3)))
+    contact, span = A['image_contact'](polymer,box)
+    _,_,shape,_,bend,_ = P['G']['dimensions'](coordinates,branch,arms,box)
+    return dict(info, max_bond=maximum, asphericity=float(shape[0]), bend=float(bend.mean()),
+                image_contact=bool(contact), max_span_over_box=span,
+                beads=len(model['atoms']), polymer_beads=int(case['polymer_beads']),
+                solvent_beads=int(case['solvent_beads']))
+
+
+def decision(base, args):
+    candidate, rec, _ = parent_record(base,args.parent,('equilibrate','extend'))
+    verify(candidate,rec)
+    need(args.reason and args.reason.strip(), 'record a scientific reason with --reason')
+    diagnostic = inspect_candidate(candidate, rec)
+    if args.mode=='accept':
+        need(not diagnostic['image_contact'], 'final or sampled periodic image contact in candidate')
+        if rec['case'].startswith('F04_N040'):
+            need(rec['stage']=='extend', 'review a sampled full-WCA extension before accepting N=40')
+    folder = base/'metadata'
+    folder.mkdir(exist_ok=True)
+    n = 1+max((int(p.stem.split('-')[-1]) for p in folder.glob('decision-*.json')), default=0)
+    path = folder/f'decision-{n:03d}.json'
+    write(path,dict(candidate=args.parent, candidate_receipt_sha256=digest(candidate/'complete.json'),
+                    decision=args.mode,reason=args.reason, reviewer=os.environ.get('USER','unknown'),
+                    unix_time=time.time(), diagnostic=diagnostic))
+    print(path)
+
+
+def inspect_candidate(where, rec):
+    result = dict(final_snapshot=rec['validation'], stage=rec['stage'],
+                  image_contact=rec['validation']['image_contact'])
+    if rec['stage']=='equilibrate':
+        result['temperature_mean'] = rec['temperature_mean']
+        result['maximum_sampled_bond'] = rec['max_bond']
+        result['blocks'] = rows(where/'equilibration_blocks.csv')
+    else:
+        scientific = runpy.run_path(str(HERE/'ANALYSIS.txt'),run_name='r8b2_analysis')
+        result.update(scientific['candidate_diagnostics'](where,rec))
+        result['image_contact'] |= rec['validation']['image_contact']
+    return result
+
+
+def acceptance(base, number):
+    path = base/'metadata'/f'decision-{number:03d}.json'
+    decision_record = read(path)
+    need(decision_record['decision']=='accept','chosen record is not an acceptance')
+    candidate = decision_record['candidate']
+    for later in sorted(path.parent.glob('decision-*.json')):
+        if later.name>path.name:
+            need(read(later)['candidate']!=candidate, 'selected decision was superseded')
+    where, rec, state = parent_record(base,candidate,('equilibrate','extend'))
+    need(digest(where/'complete.json')==decision_record['candidate_receipt_sha256'],
+         'accepted candidate receipt differs')
+    return where, rec, state, digest(path)
+
+
+def run_seed(case,replica,stage,segment,attempt):
+    return (10000000 + case['index']*10000000 + REPLICAS.index(replica)*1000000
+            + ('generate','equilibrate','extend','measure').index(stage)*100000
+            + segment*100 + attempt)
+
+
+def stage_dir(base, stage, segment):
+    if stage in ('generate','equilibrate'):
+        return base/('generation' if stage=='generate' else 'equilibration')
+    return base/('equilibration' if stage=='extend' else 'measurement')/f'segment-{segment:03d}'
+
+
+def work(args, case, base):
+    stage, parent, accepted = args.mode, None, None
+    if stage=='equilibrate':
+        parent = parent_record(base,args.parent,('generate',))
+    if stage=='extend':
+        parent = parent_record(base,args.parent,('equilibrate','extend'))
+    if stage=='measure':
+        approved = acceptance(base,args.decision)
+        accepted = approved[3]
+        if args.segment==1:
+            need(args.parent is None, 'first measurement starts from the acceptance')
+            parent = approved[:3]
+        else:
+            need(args.parent, 'later measurements require --parent')
+            parent = parent_record(base,args.parent,('measure',))
+            need(parent[1]['acceptance_sha256']==accepted and parent[1]['segment']==args.segment-1,
+                 'later segment requires the preceding segment from the same acceptance')
+
+    settings = SETTINGS[case['N']]
+    eq = stage=='equilibrate'
+    step_key = {'equilibrate':'stage4_steps','extend':'extension_steps','measure':'measurement_steps'}
+    steps = (args.steps or settings[step_key[stage]]) if stage!='generate' else None
+    molecular = args.every if args.every is not None else settings['molecular_every']
+    dump = args.dump if args.dump is not None else settings['dump_every']
+    restart = args.restart if args.restart is not None else min(steps or 0, settings['checkpoint_every'])
+    if steps:
+        need(steps>=10000 if eq else steps>0, 'too few steps for this stage')
+        need(steps%1000==0 if eq else
+             all(0<cadence<=steps and steps%cadence==0 for cadence in (molecular,dump,restart)),
+             'steps must divide into the requested diagnostic cadences')
+    location = stage_dir(base,stage,args.segment)
+    where_build, build_record = built()
+    executable = {'generate':'Bulk','equilibrate':E1,'extend':GJ,'measure':GJ}[stage]
+    info = dict(case=args.case, replica=args.replica, stage=stage, segment=args.segment, steps=steps,
+                settings_sha256=digest(HERE/'settings.json'),
+                build_receipt_sha256=digest(where_build/'complete.json'),
+                source_sha256=build_record['source_sha256'], compiler=build_record['compiler'],
+                source_git_sha=build_record['git_sha'], executable_sha256=build_record['outputs'][executable],
+                nominal_omega=float(case['omega_target']), bulk_density_argument=case['rhopoly_argument'],
+                parent=str(parent[0].relative_to(base)) if parent else None,
+                parent_receipt_sha256=digest(parent[0]/'complete.json') if parent else None,
+                parent_step=parent[1].get('end_step') if parent else None,
+                input_sha256=digest(parent[2]) if parent else None, acceptance_sha256=accepted,
+                molecular_every=molecular if stage in ('extend','measure') else None,
+                dump_every=dump if stage in ('extend','measure') else None,
+                restart_every=restart if stage in ('extend','measure') else None)
+    for previous in sorted(location.glob('attempt-*')):
+        marker = previous/'complete.json'
+        if marker.is_file():
+            existing = read(marker)
+            need(all(existing[key]==value for key,value in info.items()),
+                 f'different completed settings at {previous}; use a new segment')
+            verify(previous,existing)
+            print(f'Complete and verified: {previous}')
+            return
+
+    where = fresh_attempt(location)
+    attempt = int(where.name.split('-')[-1])
+    need(attempt<=99 and 1<=args.segment<=99, 'attempt or segment exceeds reserved seed range')
+    seed = run_seed(case,args.replica,stage,args.segment,attempt)
+    if stage=='generate':
+        argv = ['-nc=1','-na='+case['f'],'-n='+case['N'],'-rho=0.85',
+                '-rhopoly='+case['rhopoly_argument'],'-blength=0.97',f'-seed={seed}']
+    elif eq:
+        argv = ['--input',parent[2],'--output','state.e1.lammpsdat','--diagnostics','diagnostics.tsv',
+                '--arms',case['f'],'--narm',case['N'],'--seed',str(seed),'--dt-dpd','0.002',
+                '--dt-wca','0.01','--wca-ramp','--wca-ramp-steps','500','--stage4-steps',str(steps),
+                '--conformation-every','1000',*PHYSICS]
+        if case['N']=='40':
+            argv += ['--stage3b-diagnostic-every','2000']
+    else:
+        shutil.copyfile(parent[2], where/'input.lammpsdat')
+        need(digest(where/'input.lammpsdat')==info['input_sha256'], 'copied input hash differs')
+        argv = ['--input','input.lammpsdat','--steps',str(steps),'--seed',str(seed),'--dt','0.01',
+                '--molecular-every',str(molecular),'--dump',str(dump),'--dump-gz','--thermo','1000',
+                '--restart',str(restart),'--ncorr','100',*PHYSICS]
+    gpu = subprocess.check_output(['nvidia-smi','--query-gpu=index,name,uuid,driver_version',
+                                   '--format=csv'],text=True).strip() if stage!='generate' else None
+    print(f'{stage} {args.case}/{args.replica} → {where}',flush=True)
+    try:
+        command([where_build/executable,*argv],where,dict(info,seed=seed,gpu=gpu))
+        extra = {}
+        end_step = 0
+        if stage=='generate':
+            files = list(where.glob('*.lammpsdat'))
+            need(len(files)==1, 'Bulk did not write exactly one configuration')
+            state = files[0]
+        elif eq:
+            state = where/'state.e1.lammpsdat'
+            extra = A['equilibration'](where,steps)
+        else:
+            state = where/f'input.restart{1+(steps//restart)%2}.lammpsdat'
+            with state.open() as stream:
+                need(stream.readline().strip().endswith(f', step {steps}'), 'final restart step differs')
+            need('[KG] Done' in (where/'stderr.log').read_text()
+                 or '[KG] Done' in (where/'stdout.log').read_text(), 'missing normal driver completion')
+            meta, _ = O['read_segment'](where/'input.molecular.bin')
+            need(meta['seed']==seed and meta['explicit'] and meta['steps']==steps
+                 and meta['cadence']==molecular and meta['dt']==.01, 'compact identity differs')
+            sealed_meta = read(where/'input.measurement.json')
+            need(tuple(sealed_meta[k] for k in ('dump_every','restart_every','thermo_every'))
+                 ==(dump,restart,1000), 'driver output cadences differ')
+            end_step = steps
+        if eq:
+            import re
+            with state.open() as stream:
+                header = stream.readline()
+            match = re.search(r', step (\d+)\s*$',header)
+            need(match is not None,'E1 endpoint step missing from snapshot')
+            end_step = int(match[1])
+            diagnostics = rows(where/'full_wca.csv')
+            extra.update(last_diagnostic_time_tau=float(diagnostics[-1]['time']),
+                         last_diagnostic_step=int(float(diagnostics[-1]['step'])),
+                         stage4_initial_time_tau=float(diagnostics[0]['time']),
+                         stage4_initial_step=int(float(diagnostics[0]['step'])))
+        validation = prepare_snapshot(state,case,parent[2] if parent else None)
+        need(not parent or digest(parent[2])==info['input_sha256'],'parent changed during execution')
+        need(digest(where_build/executable)==info['executable_sha256'],'executable changed during execution')
+        if stage in ('extend','measure'):
+            analysis = runpy.run_path(str(HERE/'ANALYSIS.txt'),run_name='r8b2_analysis')
+            sampling = dict(info,validation=validation)
+            thermal = analysis['thermo'](where,sampling)
+            frames = list(analysis['inspect_frames'](where,sampling))
+            extra.update(sparse_frames=len(frames), sampled_image_contacts=sum(
+                r['image_contact'] for r in frames), thermo_rows=len(thermal),
+                max_sampled_bond=max(r['max_bond'] for r in frames))
+        write(where/'complete.json',dict(info,**extra,seed=seed,gpu=gpu,start_step=0,end_step=end_step,
+              duration_tau=steps*.01 if steps else 0,
+              duration_scope='full_strength_stage4' if eq else 'segment',
+              configuration=state.name,validation=validation,outputs=hashes(where),
+              command_sha256=digest(where/'command.json')))
+    except (Exception, KeyboardInterrupt) as error:
+        write(where/'failed.json',dict(error=str(error),unix_time=time.time()))
+        raise
+    print(where/'complete.json')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('build','plan','generate','equilibrate','inspect','extend',
+                                         'accept','reject','measure','status'))
+    parser.add_argument('--case',choices=cases())
+    parser.add_argument('--replica',choices=REPLICAS)
+    parser.add_argument('--segment',type=int,default=1)
+    parser.add_argument('--decision',type=int,default=1)
+    parser.add_argument('--parent')
+    parser.add_argument('--reason')
+    parser.add_argument('--allow-larger',action='store_true')
+    for name in ('steps','every','dump','restart'):
+        parser.add_argument('--'+name,type=int)
+    args = parser.parse_args()
+    if args.mode=='build':
+        build()
+    elif args.mode=='plan':
+        for name, case in cases().items():
+            print(name, case['written_box_side'],case['total_beads'],case['rhopoly_argument'],
+                  SETTINGS[case['N']])
+    else:
+        need(args.case and args.replica,'specify --case and --replica')
+        base = history(args.case,args.replica)
+        if args.mode=='status':
+            for where in sorted(base.glob('**/attempt-*')):
+                status = next((name for name in ('complete','failed','exit') if
+                               (where/(name+'.json')).is_file()), 'active or interrupted')
+                print(where.relative_to(base),status)
+            for record in sorted((base/'metadata').glob('decision-*.json')):
+                print(record.name,read(record)['decision'],read(record)['reason'])
+        elif args.mode=='inspect':
+            where, rec, _ = parent_record(base,args.parent,('equilibrate','extend'))
+            verify(where,rec)
+            print(json.dumps(inspect_candidate(where,rec),indent=2))
+        else:
+            need(not args.case.endswith('_O010') or args.allow_larger,
+                 'larger option is manual and requires --allow-larger after review')
+            need(1<=args.segment<=99 and args.decision>0 and
+                 all(value is None or value>0 for value in (args.steps,args.every,args.dump,args.restart)),
+                 'step and segment settings must be positive')
+            need(args.mode not in ('generate','equilibrate') or args.segment==1,
+                 'generation and initial E1 have no segment index')
+            if args.mode in ('equilibrate','extend','accept','reject'):
+                need(args.parent, 'choose --parent from status')
+            with lock(base):
+                if args.mode in ('accept','reject'):
+                    decision(base,args)
+                else:
+                    work(args,cases()[args.case],base)
+
+
+if __name__=='__main__':
+    main()

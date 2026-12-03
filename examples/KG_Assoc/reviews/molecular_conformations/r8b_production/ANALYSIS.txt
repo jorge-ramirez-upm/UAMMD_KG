@@ -1,0 +1,539 @@
+"""Analyze sealed segments, compare independent boxes and publish overlap tables."""
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import runpy
+import shutil
+
+import numpy as np
+from scipy.stats import t as student
+
+HERE = Path(__file__).resolve().parent
+C = runpy.run_path(str(HERE/'CAMPAIGN.txt'))
+A, O, G = C['A'], C['O'], C['P']['G']
+need, read, write, digest, rows = (C[key] for key in ('need','read','write','digest','rows'))
+SETTINGS = C['SETTINGS']
+ANALYSIS = C['ROOT']/'analysis'
+PRIMARY = ('rg_rms','arm_rms','arm_vector','extension_squared','bend_cosine')
+SIZES = PRIMARY[:2]
+MODES = (*PRIMARY[2:], 'first_chord','second_chord')
+
+
+def csv_file(path, records, fields=None):
+    records = iter(records)
+    first = next(records, None)
+    if first is None and not fields:
+        return
+    with path.open('x',newline='') as stream:
+        writer = csv.DictWriter(stream,fieldnames=fields or list(first))
+        writer.writeheader()
+        if first is not None:
+            writer.writerow(first)
+        writer.writerows(records)
+
+
+def number(value):
+    return float(value) if value is not None and np.isfinite(value) else None
+
+
+def inspect_frames(where, rec):
+    model = C['P']['C']['parse_lammps_data'](where/'input.lammpsdat')
+    atoms = [(i,*model['atoms'][i]) for i in sorted(model['atoms'])]
+    case = C['cases']()[rec['case']]
+    _, branch, arms = G['architecture'](atoms,model['bonds'],int(case['f']),int(case['N']))
+    box = np.array(rec['validation']['box'])
+    for step, coordinates in A['dump_frames'](
+            where/'input.lammpstrj.gz',model,rec['steps'],rec['dump_every']):
+        rg2, arm2, shape, _, bend, _ = G['dimensions'](coordinates,branch,arms,box)
+        increments = G['image'](np.diff(coordinates[arms],axis=2),box)
+        chain = np.cumsum(increments,axis=2)
+        points = np.vstack((np.zeros((1,3)),chain.reshape(-1,3)))
+        contact, span = A['image_contact'](points,box)
+        yield dict(step=step,time=step*.01,rg2=float(rg2[0]),arm2=float(arm2.mean()),
+                   asphericity=float(shape[0]),bend=float(bend.mean()),image_contact=int(contact),
+                   max_span_over_box=span,max_bond=float(np.linalg.norm(increments,axis=-1).max()))
+
+
+def thermo(where, rec):
+    data = np.loadtxt(where/'input.thermo',skiprows=1,ndmin=2)
+    need(data.shape[1]==7 and np.isfinite(data).all() and np.array_equal(
+        data[:,0],np.arange(0,rec['steps']+1,1000)), 'incomplete or nonfinite thermo grid')
+    return data
+
+
+def measurements(where, rec):
+    info, records = O['read_segment'](where/'input.molecular.bin')
+    need(info['seed']==rec['seed'] and info['steps']==rec['steps'] and info['explicit']
+         and info['cadence']==rec['molecular_every'] and info['dt']==.01 and len(info['stars'])==1,
+         'compact record and receipt differ')
+    star = info['stars'][0]
+    state = rec['validation']
+    need(star['branch']==state['branch'] and [terminal for terminal,_ in star['arms']]==
+         sorted(state['terminals']) and np.array_equal(info['box'],state['box']),
+         'compact topology and box differ from snapshot')
+    times = records['time'].copy()
+    rg2, arms = O['star_values'](records,star)
+    first, second = arms[...,4:7], arms[...,7:10]
+    norm = np.linalg.norm(first,axis=-1)*np.linalg.norm(second,axis=-1)
+    need(np.all(norm>0), 'degenerate chord in a production star')
+    bend = np.clip(np.sum(first*second,axis=-1)/norm,-1,1)
+    signals = dict(arm_vector=(arms[...,:3],False), extension_squared=(arms[...,3],True),
+                   bend_cosine=(bend,True), first_chord=(first,False), second_chord=(second,False))
+    return times,rg2,arms[...,3],bend,signals
+
+
+def blocks(times, rg2, arm2, bend, snapshots, thermal):
+    result = []
+    for index, chunk in enumerate(np.array_split(np.arange(len(times)),4),1):
+        need(len(chunk)>0,'insufficient compact frames for block diagnostics')
+        lo, hi = times[chunk[0]], times[chunk[-1]]
+        bounds = [row for row in snapshots if lo<=row['time']<=hi]
+        th = thermal[(lo<=thermal[:,0]*.01)&(thermal[:,0]*.01<=hi)]
+        result.append(dict(block=index,first_tau=float(lo),last_tau=float(hi),frames=len(chunk),
+                      rg2=float(rg2[chunk].mean()),arm2=float(arm2[chunk].mean()),
+                      rg_rms=float(np.sqrt(rg2[chunk].mean())),
+                      arm_rms=float(np.sqrt(arm2[chunk].mean())),bend=float(bend[chunk].mean()),
+                      temperature=float(th[:,5].mean()) if len(th) else None,
+                      potential_per_bead=float((th[:,1]+th[:,2]).mean()) if len(th) else None,
+                      asphericity=float(np.mean([r['asphericity'] for r in bounds])) if bounds else None,
+                      snapshots=len(bounds),image_contacts=sum(r['image_contact'] for r in bounds)))
+    return result
+
+
+def candidate_diagnostics(where, rec):
+    times, rg2, arm2, bend, _ = measurements(where,rec)
+    snapshots = list(inspect_frames(where,rec))
+    thermal = thermo(where,rec).copy()
+    thermal[:,1:3] /= rec['validation']['beads']
+    return dict(blocks=blocks(times,rg2,arm2,bend,snapshots,thermal),
+                image_contact=bool(sum(r['image_contact'] for r in snapshots)),
+                image_snapshots=len(snapshots),
+                maximum_sampled_bond=max(r['max_bond'] for r in snapshots),
+                max_span_over_box=max(r['max_span_over_box'] for r in snapshots))
+
+
+def correlate(times, values, center):
+    lag = (times[1]-times[0])*np.arange(len(times))
+    curve = G['autocorrelation'](values,center)
+    tau, status = G['crossing'](lag,curve)
+    integral, end = G['integration'](lag,curve)
+    # Long-lag crossings with few remaining origins are reported as descriptive.
+    support = (len(lag)-int(np.searchsorted(lag,tau))) if tau is not None else None
+    return curve, lag, dict(tau_1e=tau,status=status,first_c=number(curve[1]),
+                bound_tau=float(lag[1] if status=='unresolved_fast' else lag[-1])
+                if status in ('unresolved_fast','unresolved_slow') else None,
+                window_tau=float(lag[-1]),origins_at_crossing=support,
+                integrated_time=integral,integration_end_tau=end)
+
+
+def analyze(case, replica, name, version):
+    base = C['history'](case,replica)
+    where, rec, _ = C['parent_record'](base,name,('measure','extend'))
+    C['verify'](where,rec)
+    target = version/'per_history'/where.relative_to(C['PRODUCTION'])
+    target = target.parent/(target.name+'-'+digest(where/'complete.json')[:10])
+    source_sha = digest(where/'complete.json')
+    code = {path.name:digest(path) for path in (HERE/'ANALYSIS.txt',HERE/'CAMPAIGN.txt',
+             HERE/'settings.json',HERE.parent/'GEOMETRY.txt',HERE.parent/'r8b_observer/OBSERVABLES.txt',
+             HERE.parent/'r8b_pilot/ANALYZE.txt')}
+    if (target/'complete.json').is_file():
+        prior = read(target/'complete.json')
+        need(prior['source_receipt_sha256']==source_sha and prior['analysis_sources']==code,
+             'analysis input or code changed; select a fresh analysis version')
+        C['verify'](target,prior)
+        print(target)
+        return
+    if target.exists():
+        target = C['fresh_attempt'](target.parent/(target.name+'-retry'))
+    else:
+        target.mkdir(parents=True)
+    time,rg2,arm2,bend,signals = measurements(where,rec)
+    need(len(time)>=16,'segment has fewer than 16 samples')
+    snap = list(inspect_frames(where,rec))
+    th = thermo(where,rec).copy()
+    th[:,1:3] /= rec['validation']['beads']
+    block = blocks(time,rg2,arm2,bend,snap,th)
+    csv_file(target/'blocks.csv',block)
+    csv_file(target/'snapshots.csv',snap)
+    hist = []
+    for label, data in [('Rg',np.sqrt(rg2)),('arm_extension',np.sqrt(arm2)),('bend_cosine',bend)]:
+        counts, edges = np.histogram(data,bins=48)
+        hist.extend(dict(observable=label,lower=lo,upper=hi,count=count)
+                    for lo,hi,count in zip(edges,edges[1:],counts))
+    csv_file(target/'distributions.csv',hist)
+    results, curves = [], []
+    for label,(signal,center) in signals.items():
+        for window, subset in [('full',slice(None)),('early_half',slice(None,len(time)//2)),
+                               ('late_half',slice(len(time)//2,None)),('stride2',slice(None,None,2)),
+                               ('stride4',slice(None,None,4))]:
+            curve,lag,summary = correlate(time[subset],signal[subset],center)
+            results.append(dict(observable=label,window=window,**summary))
+            if window=='full':
+                curves.append((label,lag,curve))
+    csv_file(target/'correlations.csv',(
+        dict(observable=label,lag=lag,correlation=value,origins=len(c)-i)
+        for label,lags,c in curves for i,(lag,value) in enumerate(zip(lags,c))))
+    csv_file(target/'times.csv',results)
+    sizes = dict(rg_rms=float(np.sqrt(rg2.mean())),arm_rms=float(np.sqrt(arm2.mean())))
+    write(target/'complete.json',dict(case=case,replica=replica,n=int(C['cases']()[case]['N']),
+          source=str(where),source_receipt_sha256=source_sha,analysis_sources=code,
+          stage=rec['stage'],segment=rec['segment'],duration_tau=float(time[-1]),samples=len(time),
+          volume=rec['validation']['volume'],sizes=sizes,image_contacts=sum(r['image_contact'] for r in snap),
+          image_snapshots=len(snap),max_span_over_box=max(r['max_span_over_box'] for r in snap),
+          outputs=C['hashes'](target)))
+    print(target)
+
+
+def interval(values, confidence=.95):
+    v = np.asarray(values,float)
+    if len(v)<2:
+        return (None,None)
+    mean = v.mean()
+    half = student.ppf((1+confidence)/2,len(v)-1)*v.std(ddof=1)/math.sqrt(len(v))
+    return float(mean-half),float(mean+half)
+
+
+def welch_log(a,b):
+    if min(len(a),len(b))<3:
+        return None,None,None
+    x,y = np.log(a),np.log(b)
+    sx,sy = x.var(ddof=1)/len(x),y.var(ddof=1)/len(y)
+    delta = x.mean()-y.mean()
+    if sx+sy==0:
+        return tuple(float(math.exp(delta)) for _ in range(3))
+    df = (sx+sy)**2/(sx**2/(len(x)-1)+sy**2/(len(y)-1))
+    width = student.ppf(.95,df)*math.sqrt(sx+sy)
+    return tuple(float(math.exp(value)) for value in (delta,delta-width,delta+width))
+
+
+def margins():
+    config = SETTINGS['equivalence']
+    return dict(rg_rms=config['overlap_factor']**(1/3),arm_rms=config['arm_size_factor'],
+                **{name:config['time_factor'] for name in MODES})
+
+
+def classify_ratio(lo,hi,margin):
+    if lo is None or hi is None:
+        return 'insufficient'
+    if 1/margin<lo<=hi<margin:
+        return 'equivalent'
+    if hi<1/margin or lo>margin:
+        return 'material_difference'
+    return 'inconclusive'
+
+
+def evaluation(path, meta):
+    blocks_data = rows(path/'blocks.csv')
+    cases = {(row['observable'],row['window']):row for row in rows(path/'times.csv')}
+    eps = margins()
+    result = {}
+    for observable, value in meta['sizes'].items():
+        ratio = float(blocks_data[-1][observable])/float(blocks_data[0][observable])
+        # Screen that the compared blocks can sample the planning slow mode even
+        # if the measured lab-vector crossing is unresolved.
+        vector = cases['arm_vector','full']
+        slow = max(SETTINGS[str(meta['n'])]['slow_planning_tau'],float(vector['tau_1e'] or 0))
+        supported = meta['duration_tau']>=12*slow
+        result[observable] = dict(value=value,quality=('usable' if supported and
+                    1/eps[observable]<ratio<eps[observable] else 'stationarity_or_window'),
+                     early_late_ratio=ratio,bound_tau=None,integrated_time=None)
+    for observable in MODES:
+        whole, early, late, down = [cases[observable,window] for window in
+                                    ('full','early_half','late_half','stride2')]
+        times = [float(row['tau_1e']) for row in (whole,early,late,down) if row['tau_1e']]
+        quality = whole['status']
+        ratio = None
+        integral = None
+        if whole['tau_1e']:
+            tau = float(whole['tau_1e'])
+            tolerance = eps[observable]
+            if early['tau_1e'] and late['tau_1e']:
+                ratio = float(late['tau_1e'])/float(early['tau_1e'])
+            if (len(times)==4 and max(times)/min(times)<tolerance and
+                    float(whole['window_tau'])>=12*tau and float(whole['first_c'])>=.7):
+                quality = 'usable'
+                integrals = [float(row['integrated_time']) for row in (whole,early,late,down)
+                             if row['integrated_time']]
+                if len(integrals)==4 and min(integrals)>0 and max(integrals)/min(integrals)<tolerance:
+                    integral = integrals[0]
+            else:
+                quality = 'cadence_or_window'
+        result[observable] = dict(value=float(whole['tau_1e']) if whole['tau_1e'] else None,
+             quality=quality,early_late_ratio=ratio,bound_tau=float(whole['bound_tau'])
+             if whole['bound_tau'] else None,integrated_time=integral)
+    return result
+
+
+def selected(plan, version):
+    picks = {}
+    for row in rows(plan):
+        key = row['case'],row['replica']
+        need(key not in picks,'select at most one measurement segment per independent box')
+        base = C['history'](*key)
+        where, rec, _ = C['parent_record'](base,row['attempt'],('measure',))
+        original_receipt = digest(where/'complete.json')
+        relative = where.relative_to(C['PRODUCTION'])
+        prefix = relative.name+'-'+original_receipt[:10]
+        parent = version/'per_history'/relative.parent
+        paths = [parent/prefix,*sorted((parent/(prefix+'-retry')).glob('attempt-*'),reverse=True)]
+        path = next((p for p in paths if (p/'complete.json').is_file()),None)
+        need(path is not None,f'analyze selected segment first: {key}')
+        receipt = read(path/'complete.json')
+        need(receipt['source_receipt_sha256']==original_receipt,'stale per-history analysis')
+        need(digest(HERE/'ANALYSIS.txt')==receipt['analysis_sources']['ANALYSIS.txt'],
+             'analysis revision differs, regenerate into a new version')
+        C['verify'](path,receipt)
+        picks[key] = path,receipt,evaluation(path,receipt)
+    need(picks,'selection table is empty')
+    return picks
+
+
+def ensemble_curves(picked):
+    for case in sorted({key[0] for key in picked}):
+        histories = {}
+        for (case_id,rep),(path,_,_) in picked.items():
+            if case_id!=case:
+                continue
+            histories[rep] = {mode:{} for mode in MODES}
+            for row in rows(path/'correlations.csv'):
+                step = round(float(row['lag'])*100)
+                histories[rep][row['observable']][step] = (float(row['correlation']),
+                                                          int(row['origins']))
+        for mode in MODES:
+            groups = [history[mode] for history in histories.values()]
+            for step in sorted(set.intersection(*(set(group) for group in groups))):
+                values = [group[step][0] for group in groups if math.isfinite(group[step][0])]
+                lo,hi = interval(values)
+                yield dict(case=case,observable=mode,lag=step*.01,available_boxes=len(values),
+                           min_origins=min(group[step][1] for group in groups),
+                           mean=float(np.mean(values)) if values else None,
+                           sd=float(np.std(values,ddof=1)) if len(values)>1 else None,
+                           lo95=lo,hi95=hi)
+
+
+def equilibration_blocks(info):
+    measurement = read(Path(info['source'])/'complete.json')
+    base = C['history'](info['case'],info['replica'])
+    matches = [p for p in (base/'metadata').glob('decision-*.json')
+               if digest(p)==measurement['acceptance_sha256']]
+    need(len(matches)==1,'measurement equilibration decision is missing or ambiguous')
+    decision = read(matches[0])
+    accepted, receipt, _ = C['parent_record'](base,decision['candidate'],('equilibrate','extend'))
+    need(digest(accepted/'complete.json')==decision['candidate_receipt_sha256'],
+         'measurement equilibration receipt changed')
+    candidates = [(accepted,receipt)]
+    while receipt['stage']=='extend':
+        parent, predecessor, _ = C['parent_record'](base,receipt['parent'],('equilibrate','extend'))
+        need(digest(parent/'complete.json')==receipt['parent_receipt_sha256'],
+             'equilibration lineage receipt changed')
+        candidates.append((parent,predecessor))
+        receipt = predecessor
+    C['verify'](candidates[-1][0],receipt)
+    for i,block in enumerate(rows(candidates[-1][0]/'equilibration_blocks.csv'),1):
+        yield dict(case=info['case'],replica=info['replica'],stage='E1',block=i,
+                   rg_rms=math.sqrt(float(block['rg2'])),arm_rms=math.sqrt(float(block['arm2'])),
+                   temperature=float(block['temperature']))
+    if candidates[0][1]['stage']=='extend':
+        for block in decision['diagnostic']['blocks']:
+            yield dict(case=info['case'],replica=info['replica'],stage='accepted_extension',
+                       **{name:block[name] for name in ('block','rg_rms','arm_rms','temperature')})
+
+
+def compare(plan, version, output):
+    picked = selected(plan,version)
+    output.mkdir()
+    tables = [[],[],[],[]]
+    per_box, all_blocks, distributions, curves = tables
+    for (case, rep),(path,info,result) in picked.items():
+        prefix = dict(case=case,replica=rep)
+        per_box.extend(dict(**prefix,observable=name,**data,duration_tau=info['duration_tau'],
+                            image_contacts=info['image_contacts'],image_snapshots=info['image_snapshots'],
+                            volume=info['volume']) for name,data in result.items())
+        all_blocks.extend(dict(**prefix,**row) for row in rows(path/'blocks.csv'))
+        distributions.extend(dict(**prefix,**row) for row in rows(path/'distributions.csv'))
+        # Keep complete signed curves per history. Retain a logarithmically thinned
+        # view for portable plotting and preserve the original origin counts.
+        raw = rows(path/'correlations.csv')
+        for mode in MODES:
+            subset = [row for row in raw if row['observable']==mode]
+            indices = np.unique(np.r_[0,np.geomspace(1,len(subset)-1,400).astype(int)])
+            curves.extend(dict(**prefix,**subset[i]) for i in indices)
+    for name,table in zip(('per_box','blocks','distributions','plot_curves'),tables):
+        csv_file(output/(name+'.csv'),table)
+    csv_file(output/'equilibration_blocks.csv',(row for _,info,_ in picked.values()
+                                                for row in equilibration_blocks(info)))
+    groups = sorted({case for case,_ in picked})
+    summary = []
+    for case in groups:
+        for observable in (*SIZES,*MODES):
+            group = [r for r in per_box if r['case']==case and r['observable']==observable]
+            values = [r['value'] for r in group if r['value'] is not None]
+            drift = [math.log(r['early_late_ratio']) for r in group
+                     if r['early_late_ratio'] is not None]
+            lo,hi = interval(drift,.90)
+            drift_status = classify_ratio(math.exp(lo) if lo is not None else None,
+                                          math.exp(hi) if hi is not None else None,
+                                          margins()[observable])
+            low,high = interval(values)
+            curves_usable = (len(group)==3 and all(r['quality']=='usable' for r in group)
+                             and drift_status=='equivalent')
+            image = sum(r['image_contacts'] for r in group)
+            integrated = [r['integrated_time'] for r in group if r['integrated_time'] is not None]
+            il,ih = interval(integrated)
+            summary.append(dict(case=case,observable=observable,history_count=len(group),
+                  finite_count=len(values),mean=float(np.mean(values)) if values else None,
+                  sd=float(np.std(values,ddof=1)) if len(values)>1 else None,lo95=low,hi95=high,
+                  drift_lo90=math.exp(lo) if lo is not None else None,
+                  drift_hi90=math.exp(hi) if hi is not None else None,drift_status=drift_status,
+                  integrated_count=len(integrated),integrated_mean=float(np.mean(integrated))
+                  if len(integrated)==3 and curves_usable else None,
+                  integrated_lo95=il if len(integrated)==3 and curves_usable else None,
+                  integrated_hi95=ih if len(integrated)==3 and curves_usable else None,
+                  qualified_for_box_test=curves_usable and not image,
+                  image_contacts=image,image_snapshots=sum(r['image_snapshots'] for r in group)))
+    csv_file(output/'system_summary.csv',summary)
+    csv_file(output/'ensemble_correlations.csv',ensemble_curves(picked))
+    by = {(r['case'],r['observable']):r for r in summary}
+    box_rows, references = [],{}
+    for architecture in sorted({case.rsplit('_',1)[0] for case in C['cases']()}):
+        large,small = architecture+'_O010',architecture+'_O020'
+        for observable in (*SIZES,*MODES):
+            margin = margins()[observable]
+            a,b = ([r['value'] for r in per_box if r['case']==case and
+                    r['observable']==observable and r['value'] is not None] for case in (large,small))
+            point,lo,hi = welch_log(a,b)
+            qualified = all(by.get((case,observable),{}).get('qualified_for_box_test')
+                            for case in (large,small))
+            status = classify_ratio(lo,hi,margin) if qualified else 'pending_or_unqualified'
+            box_rows.append(dict(architecture=architecture,observable=observable,larger=large,
+                 smaller=small,large_n=len(a),small_n=len(b),ratio=point,ratio_lo90=lo,ratio_hi90=hi,
+                 equivalence_factor=margin,status=status))
+            if observable=='rg_rms':
+                use = a or b
+                if use:
+                    used_case = large if a else small
+                    mean_square = np.square(use)
+                    ci = interval(mean_square)
+                    rg0 = float(np.sqrt(mean_square.mean()))
+                    lower, upper = [math.sqrt(v) if v is not None and v>0 else None for v in ci]
+                    raw_contacts = by[used_case,observable]['image_contacts']
+                    status_label = ('qualified' if status=='equivalent' else
+                                    'provisional_image_contact' if raw_contacts else 'provisional')
+                    references[architecture] = dict(reference_case=used_case,
+                         rg0_status=status_label, dilute_reference_box_count=len(use),
+                         measured_rg0_rms=rg0,rg0_lo95=lower,rg0_hi95=upper,
+                         actual_omega=(4*math.pi/3)*rg0**3 /
+                         next(r['volume'] for r in per_box if r['case']==used_case))
+    csv_file(output/'box_comparison.csv',box_rows)
+    csv_file(output/'references.csv',[dict(architecture=key,**value)
+                                     for key,value in references.items()])
+    original = C['DATA']/'analysis/dynamics/molecular_conformations_v1/summaries/overlap.csv'
+    match = {r['system']:r for r in rows(original)}
+    dataset = rows(C['DATA']/'manifests/systems.csv')
+    need(len(dataset)==23 and set(match)=={r['system_id'] for r in dataset},
+         'canonical 23-system manifest and R8a overlap table differ')
+    overlap = []
+    for row in dataset:
+        ident = row['system_id']
+        old = match[ident]
+        architecture = f"F{int(old['f']):02d}_N{int(old['n']):03d}"
+        ref = references.get(architecture,{})
+        rg = ref.get('measured_rg0_rms')
+        nstar = float(old['star_density'])
+        ncrit = 3/(4*math.pi*rg**3) if rg else None
+        overlap.append(dict(system=ident,geometry=old['geometry'],architecture=architecture,
+             category=old['category'],star_density=nstar,finite_concentration_rg=old['rg_rms'],
+             finite_concentration_overlap=old['geometry_overlap_ratio'],
+             dilute_reference_case=ref.get('reference_case'),
+             dilute_status=ref.get('rg0_status','unavailable'),dilute_rg0=rg,
+             dilute_nstar_overlap=ncrit,dilute_rhop_overlap=float(old['beads_per_star'])*ncrit
+             if ncrit else None,dilute_overlap_ratio=nstar/ncrit if ncrit else None,
+             dilute_overlap_lo95=(4*math.pi/3)*nstar*ref['rg0_lo95']**3
+             if ref.get('rg0_lo95') else None,dilute_overlap_hi95=(4*math.pi/3)*nstar*ref['rg0_hi95']**3
+             if ref.get('rg0_hi95') else None))
+    csv_file(output/'overlap.csv',overlap)
+    shutil.copyfile(plan,output/'selection.csv')
+    write_report(output,picked,summary,box_rows,references)
+    write(output/'complete.json',dict(git=C['git']('rev-parse','HEAD'),
+          analysis_sha256=digest(Path(__file__)),settings_sha256=digest(HERE/'settings.json'),
+          selection_sha256=digest(plan),r8a_sha256=digest(original),
+          systems_sha256=digest(C['DATA']/'manifests/systems.csv'),
+          source_analysis_receipts={str(p):digest(p/'complete.json') for p,_,_ in picked.values()},
+          outputs=C['hashes'](output)))
+
+
+def write_report(output,picked,summary,box_rows,references):
+    report = ['# Dilute star reference assessment','',
+              f'{len(picked)} selected independent boxes. Each box contributes one uninterrupted '
+              'measurement segment. Every estimate is in reduced LJ units.',
+              '', '## Observed sizes and overlap status','',
+              '| Architecture | Selected box | Boxes | RMS Rg | Actual Ω | Status |',
+              '|---|---|---:|---:|---:|---|']
+    for name,r in references.items():
+        report.append(f"| {name} | {r['reference_case']} | {r['dilute_reference_box_count']} "
+                      f"| {r['measured_rg0_rms']:.4g} | {r['actual_omega']:.4g} | {r['rg0_status']} |")
+    report.extend(['','## Relaxation and finite-volume evidence','',
+        '| Box | Observable | Numeric crossings | Box screen | Image contacts / frames |',
+        '|---|---|---:|---|---:|'])
+    for r in summary:
+        if r['observable'] in PRIMARY:
+            screen = 'eligible' if r['qualified_for_box_test'] else 'pending'
+            report.append(f"| {r['case']} | {r['observable']} | {r['finite_count']}/{r['history_count']} "
+                          f"| {screen} | {r['image_contacts']}/{r['image_snapshots']} |")
+    report.extend(['','Volume outcomes use the entire 90% Welch interval for the larger/smaller '
+                   'ratio and prespecified margins. The two volumes change both star density and '
+                   'periodic image spacing. Zero observed image contacts is a sampled result.',
+                   '', '| Architecture | Observable | Volume outcome |',
+                   '|---|---|---|'])
+    report.extend(f"| {r['architecture']} | {r['observable']} | {r['status']} |"
+                  for r in box_rows if r['observable'] in PRIMARY)
+    report.extend(['','Use the signed curves, early/late blocks and window comparisons alongside the '
+                   'screens. Times marked unresolved retain observation bounds in the per-box '
+                   'table when available. Integrated times are finite first-zero integrals with '
+                   'window and cadence checks. Laboratory-vector relaxation includes star rotation.',
+                   '', 'The overlap table preserves the original R8a geometric indicator and uses '
+                   'the new reference only in the dilute columns. The prefactor is 4π/3 in '
+                   'Ω = (4π/3) n_star Rg³. Pilot results are excluded. The known N=40 slow-mode '
+                   'and finite-timestep limitations apply.',''])
+    (output/'report.md').write_text('\n'.join(report))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode',choices=('segment','summarize','figures'))
+    parser.add_argument('--case')
+    parser.add_argument('--replica')
+    parser.add_argument('--attempt')
+    parser.add_argument('--version',default='v1')
+    parser.add_argument('--selection',type=Path)
+    parser.add_argument('--output',type=Path)
+    args = parser.parse_args()
+    need(args.version.isalnum(),'use a simple analysis version such as v1')
+    version = ANALYSIS/args.version
+    if args.mode=='segment':
+        analyze(args.case,args.replica,args.attempt,version)
+    elif args.mode=='summarize':
+        need(args.selection and args.output,'choose selection and new output under the analysis version')
+        output = args.output.resolve()
+        need(output.parent==version,'summary output must be directly under the analysis version')
+        compare(args.selection,version,output)
+    else:
+        output = args.output.resolve()
+        need(output.parent==version and (output/'complete.json').is_file(),'summary output is incomplete')
+        figures = output/'figures'
+        figures.mkdir(exist_ok=True)
+        for name in ('stationarity','molecular_sizes','arm_relaxation','box_comparison',
+                     'architecture_relaxation','overlap'):
+            script = figures/f'{name}.py'
+            if not script.exists():
+                script.write_text((HERE/'FIGURE.txt').read_text().replace('MODE = None',f'MODE = {name!r}'))
+            import subprocess
+            import sys
+            subprocess.run([sys.executable,script],check=True)
+            print(script)
+
+
+if __name__=='__main__':
+    main()
