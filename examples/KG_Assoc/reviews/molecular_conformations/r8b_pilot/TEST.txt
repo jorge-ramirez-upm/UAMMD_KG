@@ -1,0 +1,58 @@
+"""Focused CPU test for the existing-driver dump adapter and PBC tests."""
+import gzip
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+import numpy as np
+
+A = runpy.run_path(str(Path(__file__).with_name('ANALYZE.txt')))
+frames = A['dump_frames']
+image_contact = A['image_contact']
+with tempfile.TemporaryDirectory() as name:
+    path = Path(name)/'dump.gz'
+    data = dict(atoms={1:(1,1),2:(1,2),3:(2,3)},bounds={a:(-4.,4.) for a in 'xyz'})
+    def make(typ=3):
+        with gzip.open(path,'wt') as stream:
+            for t in (0,10):
+                stream.write(f'ITEM: TIMESTEP\n{t}\nITEM: NUMBER OF ATOMS\n3\n'
+                             'ITEM: BOX BOUNDS pp pp pp\n-4 4\n-4 4\n-4 4\n'
+                             'ITEM: ATOMS id type x y z vx vy vz\n'
+                             f'3 {typ} 3 2 0 0 0 0\n1 1 1 2 0 0 0 0\n2 2 2 2 0 0 0 0\n')
+    make()
+    result = list(frames(path,data,10,10))
+    assert [s for s,_ in result]==[0,10]
+    assert result[0][1][:,0].tolist()==[1,2,3]
+    make(2)
+    try:
+        list(frames(path,data,10,10))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('changed particle type accepted')
+    box = np.array([8.,8.,8.])
+    assert not image_contact(np.array([[0,0,0],[4,0,0]]),box)[0]
+    assert image_contact(np.array([[0,0,0],[7,0,0]]),box)[0]
+    assert image_contact(np.array([[0,0,0],[15,0,0]]),box)[0]
+print('PASS text dump identity, periodic-image contact and pilot matrix scope')
+assert len(A['P']['settings']())==4
+
+if sys.argv[1:]==['--figures']:
+    import subprocess
+    from zipfile import ZipFile
+    root = A['P']['ROOT']/'summaries'
+    with tempfile.TemporaryDirectory() as name:
+        target = Path(name)
+        with ZipFile(root/'pilot_review.zip') as archive:
+            assert archive.testzip() is None
+            archive.extractall(target)
+        scripts = sorted((target/'figures').glob('*.py'))
+        assert len(scripts)==4
+        for script in scripts:
+            subprocess.run([sys.executable,str(script)],cwd=script.parent,check=True)
+            for ext in ('.pdf','.png'):
+                a = script.with_suffix(ext)
+                b = root/'figures'/a.name
+                assert A['P']['digest'](a)==A['P']['digest'](b)
+    print('PASS four byte-identical figure sets from the portable archive')

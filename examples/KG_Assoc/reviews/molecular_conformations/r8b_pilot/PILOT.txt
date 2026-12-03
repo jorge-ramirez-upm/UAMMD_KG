@@ -1,0 +1,284 @@
+"""Four bounded R8b cases on titan. Invoke individual phases explicitly."""
+import argparse
+import csv
+import fcntl
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+R = runpy.run_path(str(HERE.parent/'R8A.txt'))
+C = runpy.run_path(str(R['REVIEWS'].parent/'campaign/kg_assoc_campaign.py'))
+REPO,DATA = R['R6']['REPO'],R['DATA']
+ROOT = DATA/'analysis/dynamics/dilute_star_reference/pilots'
+G,R3 = R['G'],R['R3']
+need,save,read_json,digest,atomic_json = (R[k] for k in ('need','save','read_json','digest','atomic_json'))
+MATRIX = HERE.parent/'r8b_design/system_matrix.csv'
+CXX = '/usr/local/gcc-11.2.0/bin/g++'
+CUDA = Path('/usr/local/cuda-12.8')
+NVCC = CUDA/'bin/nvcc'
+LIMIT = 580
+BUILD = ROOT/'build'
+
+
+def settings():
+    rows = {}
+    for r in R['table'](MATRIX):
+        if r['f']=='4' and r['N'] in ('10','40'):
+            label = f"F04_N{int(r['N']):03d}_O0{int(float(r['omega_target'])*1000):02d}"
+            rows[label]=r
+    need(len(rows)==4,'pilot scope differs from design')
+    return rows
+
+
+def command(argv,where,seconds,input_files=(),exe_hash=None):
+    cmd = [str(x) for x in argv]
+    path = where/'command.json'
+    need(not path.exists(),'command already recorded')
+    record = dict(argv=cmd,host=socket.gethostname(),
+                  timeout_seconds=seconds,git_sha=revision(),
+                  input_sha256={str(p.relative_to(REPO) if p.is_relative_to(REPO) else p):digest(p)
+                                for p in input_files},
+                  executable_sha256=exe_hash or digest(Path(cmd[0])),
+                  env={k:os.environ[k] for k in ('CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER')
+                       if k in os.environ})
+    atomic_json(path,record)
+    start = time.monotonic()
+    with (where/'stdout.log').open('x') as out, (where/'stderr.log').open('x') as err:
+        code = subprocess.run(['timeout','--kill-after=5',str(seconds),*cmd],
+                              cwd=where,stdout=out,stderr=err).returncode
+    result = dict(exit_code=code,wall_seconds=time.monotonic()-start)
+    atomic_json(where/'exit.json',result)
+    need(code==0,f'command exit {code}. See {where}/stderr.log')
+    return result
+
+
+def git(*args):
+    return subprocess.check_output(['git',*args],cwd=REPO,text=True).strip()
+
+
+def revision():
+    return git('rev-parse','HEAD')
+
+
+def read_build():
+    info = read_json(BUILD/'complete.json')
+    for path,sha in info['outputs'].items():
+        need(digest(BUILD/path)==sha,f'changed pilot executable: {path}')
+    need(source_tree()==info['source_tree'],'pilot native source has changed')
+    return info
+
+
+def source_tree():
+    return git('ls-tree','HEAD','src','examples/KG')+'\n'+git(
+        'ls-tree','HEAD:examples/KG_Assoc','kg_assoc_star_equilibrate.cu',
+        'kg_assoc_star_topology.cuh','BulkStars')
+
+
+def build():
+    if BUILD.exists():
+        read_build()
+        return
+    kg,assoc = REPO/'examples/KG',REPO/'examples/KG_Assoc'
+    protected = ('src','examples/KG','examples/KG_Assoc/kg_assoc_star_equilibrate.cu',
+                 'examples/KG_Assoc/kg_assoc_star_topology.cuh','examples/KG_Assoc/BulkStars')
+    need(not git('status','--porcelain','--untracked-files=no','--',*protected),
+         'dirty native source inputs')
+    versions = {str(c):subprocess.check_output([c,'--version'],text=True)
+                for c in (NVCC,CXX)}
+    flags = [NVCC,f'-ccbin={CXX}','-std=c++14','--extended-lambda','-arch=sm_61','-O3',
+             '-DMAXLOGLEVEL=5',f'-I{REPO}/src',f'-I{REPO}/src/third_party']
+    commands = {
+        'Bulk':[CXX,'-O3',assoc/'BulkStars/main.cpp'],
+        'kg_assoc_star_equilibrate':[*flags,assoc/'kg_assoc_star_equilibrate.cu','-lz'],
+        'kg_uammd':[*flags,kg/'kg_uammd.cu',kg/'correlator.cpp','-lz'],
+    }
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.build-',dir=ROOT) as temp:
+        target = Path(temp)/'build'
+        target.mkdir()
+        outputs = {}
+        for name,argv in commands.items():
+            label = target/(name+'_compile')
+            label.mkdir()
+            command([*argv,'-o',target/name],label,160)
+            outputs[name]=digest(target/name)
+        atomic_json(target/'complete.json',dict(git_sha=revision(),compiler_versions=versions,
+                                               source_tree=source_tree(),outputs=outputs))
+        target.rename(BUILD)
+
+
+def validate(path,case,parent=None):
+    expected = dict(f=int(case['f']),N=int(case['N']),number_of_stars=1,
+                    total_beads=int(case['total_beads']),polymer_beads=int(case['polymer_beads']),
+                    solvent_beads=int(case['solvent_beads']),rho_p=float(case['written_rhopoly']),
+                    total_bead_density=.85)
+    meta = C['validate_geometry'](path,expected)
+    data = C['parse_lammps_data'](path)
+    box = [data['bounds'][k][1]-data['bounds'][k][0] for k in 'xyz']
+    need(all(abs(v-float(case['written_box_side']))<1e-8 for v in box),'rounded box differs')
+    if parent:
+        original = C['parse_lammps_data'](parent)
+        need(all(data[k]==original[k] for k in ('bonds','bounds','atoms')),'permanent topology changed')
+        need(set(data['velocities'])==set(data['atoms']) and
+             all(all(math.isfinite(x) for x in v) for v in data['velocities'].values()),
+             'invalid final velocities')
+    atoms = [(i,*data['atoms'][i]) for i in sorted(data['atoms'])]
+    ids,branch,arms = G['architecture'](atoms,data['bonds'],expected['f'],expected['N'])
+    need(all(data['atoms'][int(a)+1][1]==2 for a in arms[0,:,-1]) and len(ids)==1,
+         'terminal identity differs')
+    import numpy as np
+    coords = np.array([data['positions'][i] for i in sorted(data['atoms'])])
+    need(np.isfinite(coords).all(),'nonfinite coordinates')
+    rg2,r2,*_ = G['dimensions'](coords,branch,arms,np.array(box))
+    meta.update(box=box,branch=int(branch[0])+1,terminals=[int(a)+1 for a in arms[0,:,-1]],
+                rg2=float(rg2[0]),arm2=float(r2.mean()))
+    return meta
+
+
+def phase_dir(label,stage):
+    return ROOT/label/stage
+
+
+def previous(label,stage):
+    parent = phase_dir(label,stage)
+    for folder in sorted(parent.glob('attempt-*'),reverse=True):
+        marker = folder/'complete.json'
+        if marker.is_file():
+            record = read_json(marker)
+            need(all((folder/n).is_file() and digest(folder/n)==v for n,v in record['outputs'].items()),
+                 f'changed completed result: {folder}')
+            return folder,record
+    return None
+
+
+def limits(case,eq_steps=None,steps=None,dump=None):
+    n = int(case['N'])
+    return (eq_steps or (250000 if n==10 else 500000),
+            steps or (240000 if n==10 else 500000),
+            dump or (500 if n==10 else 1000))
+
+
+def run(label,stage,case,args):
+    binaries = read_build()['outputs']
+    eq_steps,steps,dump = limits(case,args.eq_steps,args.steps,args.dump)
+    if stage.startswith('benchmark'):
+        steps,dump=20000,(0 if stage=='benchmark_off' else dump)
+    if stage=='refine':
+        need(args.dump is not None and args.steps is not None,'provide explicit refinement settings')
+    prior = previous(label,stage)
+    if prior:
+        old = prior[1]
+        same = (stage=='generate' or stage=='equilibrate' and old['stage4_steps']==eq_steps or
+                stage not in ('generate','equilibrate') and
+                (old['steps'],old['dump_steps'])==(steps,dump))
+        if same:
+            print(f'{label} {stage} authenticated reuse | {prior[0]}',flush=True)
+            return
+        need(stage=='refine','completed settings differ; preserve the existing pilot')
+    parent = phase_dir(label,stage)
+    parent.mkdir(parents=True,exist_ok=True)
+    where = R['R7']['fresh_attempt'](parent)
+    physical = ['--temperature','1','--friction','0.5','--sigma','1','--epsilon','1',
+                '--fene-k','30','--fene-r0','1.5']
+    inputs = []
+    rng = ''
+    if stage=='generate':
+        binary = 'Bulk'
+        rng = int(case['generator_seed_r001'])
+        argv = ['-nc=1','-na='+case['f'],'-n='+case['N'],'-rho=0.85',
+                '-rhopoly='+case['rhopoly_argument'],'-blength=0.97',f'-seed={rng}']
+    elif stage=='equilibrate':
+        source,rec = previous(label,'generate')
+        raw = source/rec['configuration']
+        inputs = [raw]
+        binary = 'kg_assoc_star_equilibrate'
+        rng = 200000+int(case['generator_seed_r001'])
+        argv = ['--input',raw,'--output','state.e1.lammpsdat','--diagnostics','diagnostics.tsv',
+                '--arms',case['f'],'--narm',case['N'],'--seed',str(rng),'--dt-dpd','0.002',
+                '--dt-wca','0.01','--wca-ramp','--wca-ramp-steps','500',
+                '--stage4-steps',str(eq_steps),'--conformation-every','1000',
+                *physical]
+        if label=='F04_N040_O020':
+            argv += ['--stage3b-diagnostic-every','2000']
+    else:
+        source,rec = previous(label,'equilibrate')
+        snapshot = source/rec['configuration']
+        inputs = [snapshot]
+        binary = 'kg_uammd'
+        rng = 'UAMMD System wall-clock initialization; executable exposes no override'
+        shutil.copyfile(snapshot,where/'pilot.lammpsdat')
+        need(digest(where/'pilot.lammpsdat')==rec['outputs'][rec['configuration']],'snapshot copy differs')
+        need(steps>0 and (dump==0 or steps%dump==0),'final frame must land on dump grid')
+        argv = ['--input','pilot.lammpsdat','--steps',str(steps),'--dt','0.01','--skin','0.4',
+                '--dump',str(dump),'--dump-gz','--thermo','1000','--restart',str(steps),
+                '--ncorr','100',*physical]
+    print(f'{label} {stage} | {where}',flush=True)
+    result = command([BUILD/binary,*argv],where,LIMIT,inputs,binaries[binary])
+    info = dict(result,stage=stage,rng=rng,stage4_steps=eq_steps,steps=steps,dump_steps=dump)
+    if stage=='generate':
+        files = list(where.glob('*.lammpsdat'))
+        need(len(files)==1,'Bulk did not produce the unique configuration')
+        info.update(configuration=files[0].name,validation=validate(files[0],case))
+    elif stage=='equilibrate':
+        state = where/'state.e1.lammpsdat'
+        info.update(configuration=state.name,validation=validate(state,case,raw))
+        info.update(runpy.run_path(str(HERE/'ANALYZE.txt'))['equilibration'](where,eq_steps))
+    else:
+        final = where/'pilot.restart2.lammpsdat'
+        info.update(configuration=final.name,validation=validate(final,case,snapshot),
+                    dump_bytes=(where/'pilot.lammpstrj.gz').stat().st_size)
+        with final.open() as stream:
+            need(stream.readline().strip().endswith(f', step {steps}'),'final snapshot step differs')
+        if stage in ('measure','refine'):
+            info.update(runpy.run_path(str(HERE/'ANALYZE.txt'))['measure'](where,case,steps,dump))
+    info['outputs'] = {p.name:digest(p) for p in where.iterdir() if p.is_file()}
+    atomic_json(where/'complete.json',info)
+    print(f'{label} {stage} complete | {result["wall_seconds"]:.1f} s',flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('stage',choices=('check','build','generate','equilibrate','measure',
+                                       'refine','benchmark_off','benchmark_on','summarize','status'))
+    targets = settings()
+    parser.add_argument('--case',choices=tuple(targets))
+    parser.add_argument('--eq-steps',type=int)
+    parser.add_argument('--steps',type=int)
+    parser.add_argument('--dump',type=int)
+    args = parser.parse_args()
+    need(all(v is None or v>0 for v in (args.eq_steps,args.steps,args.dump)),'invalid limits')
+    need(args.eq_steps is None or args.eq_steps<=1000000,'pilot equilibration bound exceeded')
+    need(args.steps is None or args.steps<=750000,'pilot observation bound exceeded')
+    if args.stage=='check':
+        need(socket.gethostname().split('.')[0]=='titan' and ROOT.resolve()==ROOT,'requires titan')
+        subprocess.run(['nvidia-smi','--query-gpu=index,name,memory.free,utilization.gpu','--format=csv'],check=True)
+        print('Four cases:',', '.join(targets))
+        return
+    if args.stage=='status':
+        for name in targets:
+            for stage in ('generate','equilibrate','measure','refine','benchmark_off','benchmark_on'):
+                d = phase_dir(name,stage)
+                print(name,stage,len(list(d.glob('attempt-*/complete.json'))))
+        return
+    need(socket.gethostname().split('.')[0]=='titan' and ROOT.resolve()==ROOT,'requires titan')
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (ROOT/'.run.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if args.stage=='build':
+            build()
+        elif args.stage=='summarize':
+            runpy.run_path(str(HERE/'ANALYZE.txt'))['publish']()
+        else:
+            need(args.case,'choose one of the four authorized pilot cases')
+            run(args.case,args.stage,targets[args.case],args)
+
+
+if __name__=='__main__':
+    main()

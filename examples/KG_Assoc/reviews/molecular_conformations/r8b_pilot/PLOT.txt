@@ -1,0 +1,65 @@
+DPI = 150
+FORMATS = ('pdf','png')
+FONT_SIZE = 8
+
+import csv
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def read(name):
+    with (Path(__file__).resolve().parents[1]/(name+'.csv')).open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def main():
+    plt.rcParams.update({'font.size':FONT_SIZE})
+    data = read({'dimensions':'frames','size_distribution':'frames','equilibration':'equilibration_blocks',
+                 'relaxation':'correlations'}[KIND])
+    cases = sorted({r['case'] for r in data})
+    fig,axes = plt.subplots(2,2,figsize=(9,6.6),layout='constrained')
+    for ax,case in zip(axes.flat,cases):
+        chosen = [r for r in data if r['case']==case]
+        if KIND=='dimensions':
+            primary = [r for r in chosen if r['stage']=='measure']
+            for field in ('rg2','arm2'):
+                ax.plot([float(r['time']) for r in primary],[float(r[field]) for r in primary],
+                        alpha=.65,lw=.75,label=field)
+            ax.set(xlabel='Measurement time (τ)',ylabel='Squared length (σ²)')
+        elif KIND=='size_distribution':
+            primary = [r for r in chosen if r['stage']=='measure']
+            values = np.array([float(r['rg']) for r in primary])
+            ax.hist(values,bins=np.arange(np.floor(values.min()*10)/10,
+                    np.ceil(values.max()*10)/10+.10001,.1),density=True,alpha=.7)
+            ax.set(xlabel='Rg (σ)',ylabel='Density (1/σ)')
+        elif KIND=='equilibration':
+            for field in ('rg2','arm2'):
+                ax.plot([float(r['time']) for r in chosen],[float(r[field]) for r in chosen],
+                        'o-',label=field)
+            ax.set(xlabel='Elapsed equilibration time (τ)',ylabel='Block mean (σ²)')
+        else:
+            for stage in sorted({r['stage'] for r in chosen}):
+                for i,mode in enumerate(('arm_vector','extension','internal_bend')):
+                    rows = [r for r in chosen if r['stage']==stage and r['mode']==mode and
+                            r['factor']=='1' and float(r['lag'])>0]
+                    # Mark the half-window rather than removing its low-support tail.
+                    ax.plot([float(r['lag']) for r in rows],[float(r['C']) for r in rows],
+                            '-' if stage=='measure' else '--',color=f'C{i}',lw=.8,label=f'{mode} · {stage}')
+            maxlag = max(float(r['lag']) for r in chosen)
+            ax.axvline(maxlag/2,color='.65',lw=.6,ls=':')
+            ax.axhline(1/np.e,color='.4',lw=.6,ls=':')
+            ax.axhline(0,color='.7',lw=.6)
+            ax.set(xscale='log',xlabel='Lag (τ)',ylabel='Signed correlation')
+        ax.set_title(case)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=6)
+    for fmt in FORMATS:
+        meta = {'CreationDate':None,'ModDate':None} if fmt=='pdf' else {'Software':'R8b'}
+        fig.savefig(Path(__file__).with_suffix('.'+fmt),dpi=DPI,metadata=meta)
+
+
+if __name__=='__main__':
+    main()
