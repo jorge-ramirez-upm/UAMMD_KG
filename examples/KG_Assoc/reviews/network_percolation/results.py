@@ -289,7 +289,7 @@ def distribution_tables(by_history):
             history_rows.append(dict(system=key[0],replica=key[1],model=model,quantity=quantity,
                                       size=size,probability=weighted/n,defined_frames=n))
         for group,n in denom.items():
-            grouped[key[0],*group][key[1]] = (
+            grouped[(key[0], *group)][key[1]] = (
                 n,{size:weighted/n for (model,quantity,size),weighted in sums.items()
                    if (model,quantity)==group})
     summaries = []
